@@ -101,12 +101,66 @@ RADIUS_TOL   = 0.30   # reject starburst hits whose radius deviates > TOL*R_fixe
 CLEAN_FRAC   = 0.55   # frame is "clean" (update R_fixed) if >= this fraction of rays survive
 CONF_MIN     = 0.35   # per-eye confidence below this -> eye excluded from gaze estimate
 
-# Gaze-off-range alert (deviation from neutral, after correction)
-YAW_LIMIT    = 20.0   # deg; |yaw|  beyond this counts as "looking away"
-PITCH_LIMIT  = 20.0   # deg; |pitch| beyond this counts as "looking away"
-WARN_SEC     = 3.0    # seconds off-range -> yellow border
-ALERT_SEC    = 5.0    # seconds off-range -> red border
-BACK_SEC     = 0.5    # must be continuously back in range this long to clear the timer
+# Road cone (asymmetric: wide horizontal, narrow vertical) around the road center
+YAW_LIMIT        = 30.0   # deg; |yaw| beyond this = off-road (driver scans road L<->R)
+PITCH_UP_LIMIT   = 18.0   # deg up beyond this = off-road
+PITCH_DOWN_LIMIT = 24.0   # deg down beyond this = off-road (dash is closer/tolerated more)
+WARN_SEC     = 3.0    # seconds off-road -> yellow border
+ALERT_SEC    = 5.0    # seconds off-road -> red border
+BACK_SEC     = 0.5    # must be continuously back on-road this long to clear the timer
+
+
+class RoadFrame:
+    """Estimates the 'road' gaze center (neutral) as the mode of a time-decayed 2D
+    histogram of total gaze (yaw, pitch). The driver looks at the road most of the
+    time, so the densest cluster = road. A radius lock keeps the center from migrating
+    to phone/dash clusters. Camera mount position is absorbed entirely here as an offset."""
+
+    def __init__(self, lo=-80.0, hi=80.0, bin_deg=2.0, decay=0.999,
+                 rlock=15.0, min_mass=250.0, track=0.02):
+        self.lo, self.hi, self.bin = lo, hi, bin_deg
+        self.n = int((hi - lo) / bin_deg)
+        self.H = np.zeros((self.n, self.n), np.float32)   # [pitch, yaw]
+        self.decay, self.rlock, self.min_mass, self.track = decay, rlock, min_mass, track
+        self.anchor = None                                # (yaw, pitch) road center
+
+    def _i(self, v):
+        return int(np.clip((v - self.lo) / self.bin, 0, self.n - 1))
+
+    def _center(self, yi, pi):
+        return self.lo + (yi + 0.5) * self.bin, self.lo + (pi + 0.5) * self.bin
+
+    def _mode_near(self, anchor):
+        ay, ap = anchor
+        y0, y1 = self._i(ay - self.rlock), self._i(ay + self.rlock)
+        p0, p1 = self._i(ap - self.rlock), self._i(ap + self.rlock)
+        sub = self.H[p0:p1 + 1, y0:y1 + 1]
+        if sub.size == 0 or sub.max() <= 0:
+            return None
+        pi, yi = np.unravel_index(int(np.argmax(sub)), sub.shape)
+        return self._center(y0 + yi, p0 + pi)
+
+    def update(self, yaw, pitch):
+        self.H *= self.decay
+        self.H[self._i(pitch), self._i(yaw)] += 1.0
+        if self.anchor is None and self.H.sum() >= self.min_mass:
+            pi, yi = np.unravel_index(int(np.argmax(self.H)), self.H.shape)
+            self.anchor = self._center(yi, pi)            # first confident global mode
+        elif self.anchor is not None:
+            m = self._mode_near(self.anchor)              # constrained slow tracking
+            if m is not None:
+                ay, ap = self.anchor
+                self.anchor = (ay + self.track * (m[0] - ay),
+                               ap + self.track * (m[1] - ap))
+
+    def seed(self, yaw, pitch):
+        """Install-time bootstrap: dump mass at the road gaze and anchor there."""
+        self.H[self._i(pitch), self._i(yaw)] += self.min_mass
+        self.anchor = (yaw, pitch)
+
+    @property
+    def confident(self):
+        return self.anchor is not None
 
 
 def fit_circle(pts):
@@ -735,8 +789,9 @@ else:
     alpha = 0.3          # EMA weight for new frame (lower = smoother, laggier)
     ema_frame = None     # float32 accumulator
     gaze_ema = None      # smoothed gaze direction
-    out_since = None      # monotonic time when gaze first went off-range (None = cleared)
-    in_since = None       # monotonic time gaze came back in range (for return hysteresis)
+    out_since = None      # monotonic time when gaze first went off-road (None = cleared)
+    in_since = None       # monotonic time gaze came back on-road (for return hysteresis)
+    road = RoadFrame()    # learns the road center (neutral) from the gaze histogram
 
     while True:
         ok, frame = cap.read()
@@ -817,15 +872,15 @@ else:
                     ey, ep = eye_angles(gdir)                          # eye-in-head (deg)
                     tot_yaw_raw = HEAD_YAW_SIGN * head_yaw + ey        # head + eye
                     tot_pitch_raw = HEAD_PITCH_SIGN * head_pitch + ep
-                    # auto-calibrate neutral on the TOTAL (long-run median ≈ looking ahead)
-                    NEUTRAL_HIST.append((tot_yaw_raw, tot_pitch_raw))
-                    if AUTO_NEUTRAL and len(NEUTRAL_HIST) >= NEUTRAL_MIN:
-                        arr = np.array(NEUTRAL_HIST)
-                        NEUTRAL["yaw"] = float(np.median(arr[:, 0]))
-                        NEUTRAL["pitch"] = float(np.median(arr[:, 1]))
-                    yaw_c = tot_yaw_raw - NEUTRAL["yaw"]
-                    pitch_c = tot_pitch_raw - NEUTRAL["pitch"]
-                    raw_yaw, raw_pitch = tot_yaw_raw, tot_pitch_raw    # for manual calib key
+                    raw_yaw, raw_pitch = tot_yaw_raw, tot_pitch_raw    # for manual seed key
+
+                    # learn the road center as the mode of the gaze histogram (RoadFrame)
+                    road.update(tot_yaw_raw, tot_pitch_raw)
+                    if road.confident:
+                        yaw_c = tot_yaw_raw - road.anchor[0]
+                        pitch_c = tot_pitch_raw - road.anchor[1]
+                    else:
+                        yaw_c = pitch_c = 0.0                          # still learning road center
                     gdir_c = dir_from_angles(yaw_c, pitch_c)
 
                     o3 = to_cam3d(lms[NASION], w, h)
@@ -838,19 +893,25 @@ else:
                     cv2.putText(full, f"head y:{head_yaw:+.0f} p:{head_pitch:+.0f}  "
                                       f"eye y:{ey:+.0f} p:{ep:+.0f}  tot y:{yaw_c:+.0f} p:{pitch_c:+.0f}",
                                 (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
-                    cv2.putText(full, f"EYE_GAIN:{EYE_GAIN:.2f} (k/j)  PITCH_GAIN:{PITCH_GAIN:.1f} (./,)  "
-                                      f"SMOOTH:{GAZE_ALPHA:.2f} ([/])",
+                    road_txt = (f"road y:{road.anchor[0]:+.0f} p:{road.anchor[1]:+.0f}"
+                                if road.confident else "road: LEARNING...")
+                    cv2.putText(full, f"EYE_GAIN:{EYE_GAIN:.2f} (k/j)  SMOOTH:{GAZE_ALPHA:.2f} ([/])  "
+                                      f"{road_txt}  c=seed",
                                 (16, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
 
-                    # off-range dwell timer (total gaze deviation from neutral)
-                    if abs(yaw_c) > YAW_LIMIT or abs(pitch_c) > PITCH_LIMIT:
-                        in_since = None                       # off-range: cancel return grace
+                    # on/off-road decision: asymmetric cone around the learned road center
+                    off_road = road.confident and (
+                        abs(yaw_c) > YAW_LIMIT
+                        or pitch_c < -PITCH_UP_LIMIT
+                        or pitch_c > PITCH_DOWN_LIMIT)
+                    if off_road:
+                        in_since = None                       # off-road: cancel return grace
                         if out_since is None:
                             out_since = now
                     else:
                         if in_since is None:
                             in_since = now
-                        if now - in_since >= BACK_SEC:        # back in range long enough
+                        if now - in_since >= BACK_SEC:        # back on-road long enough
                             out_since = None
 
                 # alert border by continuous off-range dwell time
@@ -871,23 +932,23 @@ else:
                 if key == ord("q"):
                     break
                 elif key == ord("c") and gaze_dirs:
-                    NEUTRAL["yaw"], NEUTRAL["pitch"] = raw_yaw, raw_pitch   # calibrate neutral
+                    road.seed(raw_yaw, raw_pitch)            # install bootstrap: look at road, press c
                 elif key == ord("."):
                     PITCH_GAIN += 0.5
                 elif key == ord(","):
                     PITCH_GAIN = max(PITCH_GAIN - 0.5, 1.0)
                 elif key == ord("h"):
                     HEAD_YAW_SIGN = -HEAD_YAW_SIGN
-                    NEUTRAL_HIST.clear()
+                    road.H[:] = 0; road.anchor = None         # frame changed -> relearn road
                 elif key == ord("b"):
                     HEAD_PITCH_SIGN = -HEAD_PITCH_SIGN
-                    NEUTRAL_HIST.clear()
+                    road.H[:] = 0; road.anchor = None
                 elif key == ord("k"):
                     EYE_GAIN += 0.25
-                    NEUTRAL_HIST.clear()
+                    road.H[:] = 0; road.anchor = None
                 elif key == ord("j"):
                     EYE_GAIN = max(EYE_GAIN - 0.25, 0.25)
-                    NEUTRAL_HIST.clear()
+                    road.H[:] = 0; road.anchor = None
                 elif key == ord("]"):
                     GAZE_ALPHA = min(GAZE_ALPHA + 0.05, 1.0)
                 elif key == ord("["):
