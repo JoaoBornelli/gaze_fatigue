@@ -5,3 +5,4 @@ calibration.json
 gaze_screen_calib.json
 models/
 spike_gaze.py
+logs/

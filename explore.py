@@ -1,5 +1,11 @@
+import csv
+import datetime
 import glob
+import os
+import subprocess
 import time
+from rppg import RPPGTracker
+from perclos import PerclosTracker, eye_aspect_ratio
 from collections import defaultdict, deque
 import cv2
 import numpy as np
@@ -99,7 +105,7 @@ DIAM_PX_HIST = defaultdict(lambda: deque(maxlen=90))  # iris_idx -> raw diameter
 RADIUS_MEM   = defaultdict(lambda: deque(maxlen=60))  # iris_idx -> crop-px radii (clean frames)
 RADIUS_TOL   = 0.30   # reject starburst hits whose radius deviates > TOL*R_fixed (eyelid edges)
 CLEAN_FRAC   = 0.55   # frame is "clean" (update R_fixed) if >= this fraction of rays survive
-CONF_MIN     = 0.35   # per-eye confidence below this -> eye excluded from gaze estimate
+CONF_MIN     = 0.70   # per-eye confidence below this -> eye excluded from gaze estimate
 
 # Road cone (asymmetric: wide horizontal, narrow vertical) around the road center
 YAW_LIMIT        = 30.0   # deg; |yaw| beyond this = off-road (driver scans road L<->R)
@@ -518,7 +524,7 @@ def draw_wire_sphere(frame, center, radius, axis, w, h, n_par=5, n_mer=8, seg=28
         draw_ring(mer)
 
 
-def draw_gaze_views(gdir):
+def draw_gaze_views(gdir, rppg=None, perclos_status=None):
     """3 orthogonal views of the gaze direction (camera coords: X right, Y down, Z depth).
     Front=XY, Side=ZY (camera to the right), Top=XZ (camera up). Returns a panel image."""
     cell = 170
@@ -544,6 +550,25 @@ def draw_gaze_views(gdir):
     pitch = np.degrees(np.arctan2(gy, -gz))
     cv2.putText(panel, f"yaw:{yaw:+5.1f}  pitch:{pitch:+5.1f}", (8, 20),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+    if rppg is not None:
+        lines = []
+        lines.append(f"[{rppg.method}] (p)")              # active rPPG method
+        if rppg.smooth_bpm is not None:
+            lines.append(f"HR {rppg.smooth_bpm:.0f} bpm")
+        if rppg.smooth_rpm is not None:
+            lines.append(f"RR {rppg.smooth_rpm:.0f} rpm")
+        hrvar, hv_reason = rppg.get_hr_variability_status()
+        if hrvar is not None:
+            lines.append(f"HRvar {hrvar:.1f}bpm")
+        else:
+            lines.append(f"HRvar -- {hv_reason}")
+        if perclos_status is not None:
+            pv, pr = perclos_status
+            lines.append(f"PERCLOS {pv*100:.0f}%" if pv is not None else f"PERCLOS -- {pr}")
+        for i, line in enumerate(lines):
+            (tw, _), _ = cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)
+            cv2.putText(panel, line, (cell * 3 - tw - 6, 14 + i * 14),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.38, (180, 220, 180), 1, cv2.LINE_AA)
     return panel
 
 
@@ -791,17 +816,49 @@ else:
     gaze_ema = None      # smoothed gaze direction
     out_since = None      # monotonic time when gaze first went off-road (None = cleared)
     in_since = None       # monotonic time gaze came back on-road (for return hysteresis)
+    alert_level = None    # current notification level: None | "warn" | "alert"
+    rppg = RPPGTracker()
+    perclos_tr = PerclosTracker()
+    drowsy_alerted = False   # estado p/ não spammar alerta de sonolência
     road = RoadFrame()    # learns the road center (neutral) from the gaze histogram
+
+    # --- session CSV log (long-duration acquisition) ---
+    _log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    os.makedirs(_log_dir, exist_ok=True)
+    _stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    _log_path = os.path.join(_log_dir, f"session_{_stamp}.csv")
+    _log_file = open(_log_path, "w", newline="")
+    _log_writer = csv.writer(_log_file)
+    _log_writer.writerow([
+        "elapsed_s", "face", "hr_raw_bpm", "hr_smooth_bpm", "snr_db",
+        "rr_rpm", "hrvar_bpm", "yaw_c_deg", "pitch_c_deg",
+        "off_road", "road_confident", "fps", "method", "ear", "perclos",
+    ])
+    _log_file.flush()
+    _log_start = time.monotonic()
+    _last_log_mono = 0.0
+    print(f"[log] session CSV -> {_log_path}")
 
     while True:
         ok, frame = cap.read()
         if not ok:
             break
         frame = cv2.flip(frame, 1)   # selfie / mirror view: left = left
+        # CLAHE on L channel (tame glare / boost local contrast) -- experimental
+        _lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        _l, _a, _b = cv2.split(_lab)
+        _cl = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(_l)
+        frame = cv2.cvtColor(cv2.merge((_cl, _a, _b)), cv2.COLOR_LAB2BGR)
         now = time.monotonic()
         fps = 0.9 * fps + 0.1 / max(now - last, 1e-6)
         last = now
         frame_idx += 1
+
+        face_present = False
+        log_yaw_c = float("nan")
+        log_pitch_c = float("nan")
+        log_off_road = ""
+        log_road_conf = int(road.anchor is not None)
 
         stable = frame   # frame EMA removed; use raw frame
 
@@ -811,10 +868,24 @@ else:
 
         if result.face_landmarks:
             lms = result.face_landmarks[0]
+            face_present = True
             h, w = stable.shape[:2]
 
             if SKELETON_ONLY:
                 full = stable.copy()
+                rgb = cv2.cvtColor(stable, cv2.COLOR_BGR2RGB)
+                rppg.feed_frame(rgb, lms, int(now * 1000))
+                rppg.maybe_recompute(int(now * 1000))
+                cur_ear = eye_aspect_ratio(lms, w, h)
+                perclos_tr.feed(cur_ear, int(now * 1000))
+                pcl, pcl_reason = perclos_tr.get_status()
+                if pcl is not None and pcl > perclos_tr.alert_thresh:
+                    if not drowsy_alerted:
+                        subprocess.Popen(["notify-send", "-u", "critical", "-t", "5000",
+                                          "Drowsiness 😴", f"PERCLOS {pcl*100:.0f}% — take a break"])
+                        drowsy_alerted = True
+                elif pcl is not None and pcl < perclos_tr.alert_thresh * 0.6:
+                    drowsy_alerted = False   # histerese: rearma quando bem abaixo
                 curve = temple_curve_3d(lms, w, h)
                 pts_map = {i: (int(lms[i].x * w), int(lms[i].y * h))
                            for i in NEEDED if i < len(lms)}
@@ -840,8 +911,8 @@ else:
                     B2 = project3d(g["B"], w, h)
                     # 3D wireframe sphere oriented along the A->B eyeball axis
                     draw_wire_sphere(full, g["center"], g["D"] / 2.0, g["B"] - g["A"], w, h)
-                    cv2.circle(full, (int(A2[0]), int(A2[1])), 2, (0, 255, 0), -1)     # pole A
-                    cv2.circle(full, (int(B2[0]), int(B2[1])), 2, (0, 220, 255), -1)   # pole B
+                    cv2.circle(full, (int(A2[0]), int(A2[1])), 2, (0, 255, 0), -1)   # pole A
+                    cv2.circle(full, (int(B2[0]), int(B2[1])), 2, (0, 220, 255), -1) # pole B
 
                     # iris stamped on the globe: ray through detected iris ∩ sphere
                     det = detect_iris(stable, pts_map, iris_i, corners, debug=True)
@@ -889,7 +960,7 @@ else:
                     t2 = project3d(o3 + L * gdir_c, w, h)
                     cv2.arrowedLine(full, (int(o2[0]), int(o2[1])), (int(t2[0]), int(t2[1])),
                                     (0, 0, 255), 2, cv2.LINE_AA, tipLength=0.2)
-                    cv2.imshow("gaze3d", draw_gaze_views(gdir_c))
+                    cv2.imshow("gaze3d", draw_gaze_views(gdir_c, rppg, (pcl, pcl_reason)))
                     cv2.putText(full, f"head y:{head_yaw:+.0f} p:{head_pitch:+.0f}  "
                                       f"eye y:{ey:+.0f} p:{ep:+.0f}  tot y:{yaw_c:+.0f} p:{pitch_c:+.0f}",
                                 (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
@@ -904,6 +975,9 @@ else:
                         abs(yaw_c) > YAW_LIMIT
                         or pitch_c < -PITCH_UP_LIMIT
                         or pitch_c > PITCH_DOWN_LIMIT)
+                    log_yaw_c = yaw_c
+                    log_pitch_c = pitch_c
+                    log_off_road = int(off_road)
                     if off_road:
                         in_since = None                       # off-road: cancel return grace
                         if out_since is None:
@@ -916,6 +990,23 @@ else:
 
                 # alert border by continuous off-range dwell time
                 dwell = (now - out_since) if out_since is not None else 0.0
+
+                # OS notifications on level transitions
+                if dwell > ALERT_SEC:
+                    new_level = "alert"
+                elif dwell > WARN_SEC:
+                    new_level = "warn"
+                else:
+                    new_level = None
+                if new_level != alert_level:
+                    if new_level == "alert":
+                        subprocess.Popen(["notify-send", "-u", "critical", "-t", "4000",
+                                          "Gaze Alert 🔴", f"OFF-ROAD {dwell:.0f}s — eyes on road"])
+                    elif new_level == "warn":
+                        subprocess.Popen(["notify-send", "-u", "normal", "-t", "3000",
+                                          "Gaze Warning 🟡", "Eyes drifting off road"])
+                    alert_level = new_level
+
                 if dwell > ALERT_SEC:
                     bc, bt = (0, 0, 255), 24
                 elif dwell > WARN_SEC:
@@ -927,10 +1018,41 @@ else:
                     cv2.putText(full, f"OFF {dwell:.1f}s", (16, h - 20),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, bc, 2, cv2.LINE_AA)
 
+                # throttled CSV row (~1 Hz) for the long acquisition
+                if now - _last_log_mono >= 1.0:
+                    _last_log_mono = now
+                    _hr_raw = rppg.last_heart["bpm"] if rppg.last_heart else ""
+                    _snr = rppg.last_heart["snr_db"] if rppg.last_heart else ""
+                    _hr_sm = rppg.smooth_bpm if rppg.smooth_bpm is not None else ""
+                    _rr = rppg.smooth_rpm if rppg.smooth_rpm is not None else ""
+                    _hrvar = rppg.get_hr_variability()
+                    _log_writer.writerow([
+                        f"{now - _log_start:.2f}", int(face_present),
+                        f"{_hr_raw:.1f}" if _hr_raw != "" else "",
+                        f"{_hr_sm:.1f}" if _hr_sm != "" else "",
+                        f"{_snr:.1f}" if _snr != "" else "",
+                        f"{_rr:.1f}" if _rr != "" else "",
+                        f"{_hrvar:.2f}" if _hrvar is not None else "",
+                        f"{log_yaw_c:.1f}", f"{log_pitch_c:.1f}",
+                        log_off_road, log_road_conf, f"{fps:.1f}", rppg.method,
+                        f"{cur_ear:.3f}" if cur_ear is not None else "",
+                        f"{pcl:.3f}" if pcl is not None else "",
+                    ])
+                    _log_file.flush()
+
                 cv2.imshow("explore", full)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q"):
                     break
+                elif key == ord("d"):                        # dump rPPG/HRV diagnostic
+                    import json
+                    _dump = "/tmp/claude-1002/-home-joaobornelli-Documents-Project-gaze-fatigue/9f404eb9-7a40-497d-9a6e-6d91dcfa40c4/scratchpad/rppg_dump.txt"
+                    with open(_dump, "a") as _f:
+                        _f.write(json.dumps(rppg.debug_snapshot(), default=str) + "\n")
+                    print(f"[rppg] snapshot dumped to {_dump}")
+                elif key == ord("p"):                        # toggle POS <-> CHROM
+                    rppg.method = "CHROM" if rppg.method == "POS" else "POS"
+                    print(f"[rppg] method -> {rppg.method}")
                 elif key == ord("c") and gaze_dirs:
                     road.seed(raw_yaw, raw_pitch)            # install bootstrap: look at road, press c
                 elif key == ord("."):
@@ -987,6 +1109,17 @@ else:
             cv2.imshow("right_eye", rp)
             cv2.imshow("left_eye", lp)
             cv2.imshow("explore", full)
+        else:
+            # no face this frame: log a face=0 row so coverage gaps are explicit
+            if now - _last_log_mono >= 1.0:
+                _last_log_mono = now
+                _hrvar = rppg.get_hr_variability()
+                _log_writer.writerow([
+                    f"{now - _log_start:.2f}", 0, "", "", "", "",
+                    f"{_hrvar:.2f}" if _hrvar is not None else "",
+                    "", "", "", log_road_conf, f"{fps:.1f}", rppg.method, "", "",
+                ])
+                _log_file.flush()
 
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q"):
@@ -1008,6 +1141,7 @@ else:
         elif key == ord("y"):
             GAZE_SY = -GAZE_SY
     cap.release()
+    _log_file.close()
     detector.close()
 
 cv2.destroyAllWindows()
