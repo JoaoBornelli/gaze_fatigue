@@ -1,6 +1,7 @@
 import csv
 import datetime
 import glob
+import json
 import os
 import subprocess
 import time
@@ -49,7 +50,8 @@ RIGHT_LIDS = (159, 145)   # upper, lower eyelid mid (fissure height)
 LEFT_LIDS  = (386, 374)
 NOSE = 1
 NASION = 168
-NEEDED = [RIGHT_IRIS, LEFT_IRIS, 33, 133, 263, 362, 159, 145, 386, 374, NOSE, NASION]
+IRIS_RING = [469, 470, 471, 472, 474, 475, 476, 477]   # MP iris boundary (right 469-472, left 474-477)
+NEEDED = [RIGHT_IRIS, LEFT_IRIS, 33, 133, 263, 362, 159, 145, 386, 374, NOSE, NASION] + IRIS_RING
 
 # Anthropometric constants for eyeball-size estimation
 HVID_MM        = 11.7   # horizontal visible iris diameter (literature mean) -> px->mm scale
@@ -57,10 +59,18 @@ ORBITAL_FACTOR = 1.15   # orbital width  ~= HEF * 1.15
 EYEBALL_FACTOR = 0.88   # eyeball diam   ~= orbital width * 0.88
 
 ZOOM_H     = 300
-BBOX_SCALE = 0.6    # bbox half-size as a fraction of the eye-corner distance
+BBOX_SCALE = 0.6    # bbox half-size as a fraction of the eye-corner distance (bootstrap only)
+IRIS_CROP_K = 2.5   # bbox half-size as a multiple of the stable frame-px iris radius
+                    # -> crop tracks the iris (foreshortens little), not the corner span
+                    #    (which shrinks with head/eye turn and was clipping the limbus)
 N_RAYS     = 24     # rays cast outward from the seed
 R_MIN_F    = 0.07   # min iris radius as fraction of ZOOM_H
 R_MAX_F    = 0.32   # max iris radius as fraction of ZOOM_H
+SOBEL_KSIZE = 5      # per-ray gradient kernel; bigger = more noise-robust at low iris res
+SHARPEN_AMT = 1.0    # unsharp-mask strength on the eye crop (0=off); live-tune n/m
+SHARPEN_SIGMA = 2.5  # unsharp-mask blur radius (px, crop space)
+CLAHE_ON   = True    # eye-local contrast equalization on the crop; toggle 'e'
+_CLAHE_EYE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))  # local pass (crop is small)
 
 # Eyeball model
 EYE_RATIO = 2.05    # eyeball diameter / iris diameter  -> R_eye = 2.05 * r_iris
@@ -103,6 +113,9 @@ SKELETON_ONLY = True   # show ONLY the skull skeleton overlay (no crops/spheres/
 DIAM_HIST    = defaultdict(lambda: deque(maxlen=90))  # iris_idx -> diameter/eye_w ratios
 DIAM_PX_HIST = defaultdict(lambda: deque(maxlen=90))  # iris_idx -> raw diameter in frame px
 RADIUS_MEM   = defaultdict(lambda: deque(maxlen=60))  # iris_idx -> crop-px radii (clean frames)
+IRIS_R_MEM   = defaultdict(lambda: deque(maxlen=30))  # iris_idx -> FRAME-px iris radii (crop sizing)
+GLOBE_C_HIST = defaultdict(lambda: deque(maxlen=45))  # tag -> recent projected globe center (x,y) [diag]
+GLOBE_R_HIST = defaultdict(lambda: deque(maxlen=45))  # tag -> recent globe diameter, frame px  [diag]
 RADIUS_TOL   = 0.30   # reject starburst hits whose radius deviates > TOL*R_fixed (eyelid edges)
 CLEAN_FRAC   = 0.55   # frame is "clean" (update R_fixed) if >= this fraction of rays survive
 CONF_MIN     = 0.70   # per-eye confidence below this -> eye excluded from gaze estimate
@@ -114,6 +127,35 @@ PITCH_DOWN_LIMIT = 24.0   # deg down beyond this = off-road (dash is closer/tole
 WARN_SEC     = 3.0    # seconds off-road -> yellow border
 ALERT_SEC    = 5.0    # seconds off-road -> red border
 BACK_SEC     = 0.5    # must be continuously back on-road this long to clear the timer
+NOTIFY_COOLDOWN_SEC = 20.0   # min gap between OS notifications, regardless of how choppy the gaze is
+
+# Lateral cone calibration: look at the leftmost and rightmost screen corners (across
+# all monitors) to size the yaw cone to the real desk layout instead of a fixed guess.
+CONE_CALIB_PATH = "cone_calib.json"
+
+
+def load_cone_calib():
+    """Returns (yaw_left, yaw_right) raw yaw samples, or None if no calibration saved."""
+    try:
+        with open(CONE_CALIB_PATH) as f:
+            d = json.load(f)
+        return float(d["yaw_left"]), float(d["yaw_right"])
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def save_cone_calib(yaw_left, yaw_right):
+    with open(CONE_CALIB_PATH, "w") as f:
+        json.dump({"yaw_left": yaw_left, "yaw_right": yaw_right}, f)
+
+
+def cone_from_calib(calib):
+    """(yaw_left, yaw_right) raw samples -> {center, limit_left, limit_right} deg, or None."""
+    if calib is None:
+        return None
+    lo, hi = min(calib), max(calib)
+    center = (lo + hi) / 2.0
+    return {"center": center, "limit_left": center - lo, "limit_right": hi - center}
 
 
 class RoadFrame:
@@ -268,6 +310,15 @@ def estimate_eye_size(lms, w, h, hvid_px, corners, lids):
             "orbw_mm": orbw_mm, "eyed_mm": eyed_mm}
 
 
+def resize_to_zoom(crop, ch, cw):
+    """Resize an eye crop to ZOOM_H tall, cubic-upscaling when the source eye is small
+    (far from camera) so the iris has enough samples for a clean gradient."""
+    scale = ZOOM_H / ch
+    interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+    crop = cv2.resize(crop, (int(cw * scale), ZOOM_H), interpolation=interp)
+    return crop, scale
+
+
 def starburst_hits(gray, seed, r_min, r_max):
     """Cast N_RAYS from the seed; per ray return the max dark->bright gradient point.
     Returns list of (x, y, rad)."""
@@ -286,13 +337,13 @@ def starburst_hits(gray, seed, r_min, r_max):
                 coords.append((x, y, rad))
         if len(profile) < 4:
             continue
-        prof = np.array(profile, dtype=np.float32)
-        prof = cv2.GaussianBlur(prof.reshape(-1, 1), (1, 5), 0).flatten()
-        grad = np.diff(prof)                # dark(iris) -> bright(sclera): positive edge
+        prof = np.array(profile, dtype=np.float32).reshape(-1, 1)
+        ksize = SOBEL_KSIZE if len(profile) > SOBEL_KSIZE else 3
+        grad = cv2.Sobel(prof, cv2.CV_32F, dx=0, dy=1, ksize=ksize).flatten()
         j = int(np.argmax(grad))
         if grad[j] <= 0:
             continue
-        hits.append(coords[j])              # (x, y, rad)
+        hits.append(coords[j])              # (x, y, rad); Sobel derivative is centered on j
     return hits
 
 
@@ -337,7 +388,14 @@ def detect_iris(frame, pts_map, iris_idx, corners, debug=False):
         eye_w = np.hypot(ax - bx, ay - by)
     else:
         eye_w = 60.0
-    half = max(int(BBOX_SCALE * eye_w), 12)
+    # crop half-size: prefer the STABLE iris radius (foreshortens little) over the
+    # corner span (shrinks with turn and clips the limbus). Fall back to corner span
+    # only until the iris size is learned.
+    r_mem = IRIS_R_MEM[iris_idx]
+    if len(r_mem) >= 5:
+        half = max(int(IRIS_CROP_K * float(np.median(r_mem))), 12)
+    else:
+        half = max(int(BBOX_SCALE * eye_w), 12)
     x1 = max(ix - half, 0); y1 = max(iy - half, 0)
     x2 = min(ix + half, fw); y2 = min(iy + half, fh)
     crop = frame[y1:y2, x1:x2]
@@ -346,11 +404,15 @@ def detect_iris(frame, pts_map, iris_idx, corners, debug=False):
 
     if ch == 0 or cw == 0:
         return None
-    scale = ZOOM_H / ch
-    crop = cv2.resize(crop, (int(cw * scale), ZOOM_H))
+    crop, scale = resize_to_zoom(crop, ch, cw)
     seed = (int((ix - x1) * scale), int((iy - y1) * scale))
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     gray = cv2.bilateralFilter(gray, d=9, sigmaColor=30, sigmaSpace=9)
+    if CLAHE_ON:                               # eye-local contrast: rescue washed-out edges
+        gray = _CLAHE_EYE.apply(gray)
+    if SHARPEN_AMT > 0:                        # unsharp mask: crisp up the limbus edge
+        blur = cv2.GaussianBlur(gray, (0, 0), SHARPEN_SIGMA)
+        gray = cv2.addWeighted(gray, 1 + SHARPEN_AMT, blur, -SHARPEN_AMT, 0)
 
     hits_all = starburst_hits(gray, seed, int(R_MIN_F * ZOOM_H), int(R_MAX_F * ZOOM_H))
     if len(hits_all) < 6:
@@ -385,11 +447,12 @@ def detect_iris(frame, pts_map, iris_idx, corners, debug=False):
 
     iris_frame = (x1 + cx / scale, y1 + cy / scale)
     diam = 2 * r / scale
+    IRIS_R_MEM[iris_idx].append(r / scale)     # frame-px iris radius -> sizes next crop
 
     if not debug:
         return iris_frame, diam, conf
 
-    vis = crop.copy()
+    vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)   # show the PROCESSED image the detector sees
     for (hx, hy, _) in hits:                                   # surviving rays
         cv2.line(vis, seed, (hx, hy), (60, 120, 60), 1, cv2.LINE_AA)
         cv2.circle(vis, (hx, hy), 2, (0, 255, 0), -1)
@@ -401,9 +464,109 @@ def detect_iris(frame, pts_map, iris_idx, corners, debug=False):
     cv2.putText(vis, f"cY:{cy:5.1f}  rawY:{seed[1]:3d}  dY:{cy - seed[1]:+5.1f}",
                 (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
     cc = (0, 255, 0) if conf >= CONF_MIN else (0, 0, 255)
-    cv2.putText(vis, f"n:{len(hits)}  r:{r:4.1f}  conf:{conf:.2f}", (6, 42),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, cc, 1, cv2.LINE_AA)
-    return iris_frame, diam, conf, vis
+    cv2.putText(vis, f"n:{len(hits)} r:{r:4.1f} conf:{conf:.2f} half:{half} miss:{N_RAYS - len(hits_all)} shp:{SHARPEN_AMT:.1f} clahe:{'on' if CLAHE_ON else 'off'}",
+                (6, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.5, cc, 1, cv2.LINE_AA)
+
+    # ── instrumentation (display only): arc coverage + independent center checks ──
+    # arc actually seen = 360 minus the largest angular gap between surviving hits
+    a = np.sort(ang)
+    if len(a) > 1:
+        gaps = np.diff(a)
+        wrap = (a[0] + 2 * np.pi) - a[-1]
+        arc_deg = float(np.degrees(2 * np.pi - max(float(gaps.max()), wrap)))
+    else:
+        arc_deg = 0.0
+    # compare the starburst center against two centers it can't bias: the raw MP iris
+    # landmark, and the centroid of the MP iris-ring landmarks (all in frame px)
+    d_raw = float(np.hypot(iris_frame[0] - ix, iris_frame[1] - iy))
+    ring = [pts_map[iris_idx + k] for k in range(1, 5) if (iris_idx + k) in pts_map]
+    if len(ring) == 4:
+        rcx = float(np.mean([p[0] for p in ring])); rcy = float(np.mean([p[1] for p in ring]))
+        d_ring = float(np.hypot(iris_frame[0] - rcx, iris_frame[1] - rcy))
+        cv2.drawMarker(vis, (int((rcx - x1) * scale), int((rcy - y1) * scale)),
+                       (255, 255, 0), cv2.MARKER_DIAMOND, 12, 1)   # MP ring centroid (cyan)
+    else:
+        d_ring = float("nan")
+    cv2.putText(vis, f"arc:{arc_deg:3.0f}d  dRaw:{d_raw:4.1f}  dRing:{d_ring:4.1f}px", (6, 62),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+
+    # ── ellipse fit (Petersch & Dierkes model): shape -> gaze angle ───────────────
+    # cos(theta) = minor/major axis ratio; minor-axis direction = gaze azimuth.
+    # Display + log only (does NOT feed gaze yet) -- validating the shape->angle read.
+    ell_ratio = ell_theta = ell_yaw = ell_pitch = float("nan")
+    if len(hits) >= 5:
+        pts_e = np.array([(hx, hy) for hx, hy, _ in hits], dtype=np.float32)
+        (ecx, ecy), (d1, d2), eang = cv2.fitEllipse(pts_e)
+        a_rad = np.deg2rad(eang)
+        d1_dir = np.array([np.cos(a_rad), np.sin(a_rad)])      # axis of length d1
+        d2_dir = np.array([np.sin(a_rad), -np.cos(a_rad)])     # axis of length d2 (perp)
+        if d1 <= d2:
+            minor_len, major_len, minor_dir = d1, d2, d1_dir
+        else:
+            minor_len, major_len, minor_dir = d2, d1, d2_dir
+        ell_ratio = float(minor_len / major_len) if major_len > 0 else float("nan")
+        ell_theta = float(np.degrees(np.arccos(np.clip(ell_ratio, 0.0, 1.0))))
+        # disambiguate azimuth: limbus center displaces from eyeball center toward gaze;
+        # eye-corner midpoint ~ eyeball center. Orient minor_dir to agree with that offset.
+        mdir = minor_dir
+        if c0 in pts_map and c1 in pts_map:
+            cmx = ((pts_map[c0][0] + pts_map[c1][0]) / 2 - x1) * scale
+            cmy = ((pts_map[c0][1] + pts_map[c1][1]) / 2 - y1) * scale
+            s = np.dot(minor_dir, np.array([ecx - cmx, ecy - cmy]))
+            if s < 0:
+                mdir = -minor_dir
+        sin_t = float(np.sqrt(max(1.0 - ell_ratio ** 2, 0.0)))
+        # gaze normal in camera coords (x right, y down, toward camera = -z)
+        nx, ny, nz = sin_t * mdir[0], sin_t * mdir[1], -ell_ratio
+        ell_yaw = float(np.degrees(np.arctan2(nx, -nz)))
+        ell_pitch = float(np.degrees(np.arctan2(ny, -nz)))
+        # draw fitted ellipse (orange) + minor-axis gaze arrow
+        cv2.ellipse(vis, ((ecx, ecy), (d1, d2), eang), (0, 140, 255), 1, cv2.LINE_AA)
+        cv2.drawMarker(vis, (int(ecx), int(ecy)), (0, 140, 255), cv2.MARKER_TILTED_CROSS, 12, 1)
+        tip = (int(ecx + major_len * sin_t * mdir[0]), int(ecy + major_len * sin_t * mdir[1]))
+        cv2.arrowedLine(vis, (int(ecx), int(ecy)), tip, (0, 140, 255), 2, cv2.LINE_AA, tipLength=0.3)
+        cv2.putText(vis, f"ell b/a:{ell_ratio:.2f} th:{ell_theta:3.0f}  y:{ell_yaw:+4.0f} p:{ell_pitch:+4.0f}",
+                    (6, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 140, 255), 1, cv2.LINE_AA)
+
+    # ── round-side center (asymmetric-deformation model) ──────────────────────────
+    # Under side gaze the limbus deforms on one side (compressed/occluded) while the
+    # other stays circular. The reliable "round" side keeps local curvature ~ 1/R_fixed;
+    # estimate the center from ONLY that side. The true limbus center sits displaced
+    # toward the round/rim side, so this should beat the symmetric circle centroid.
+    round_dx = round_dy = float("nan"); n_round = 0
+    if len(hits) >= 8:
+        H = np.array([(hx, hy) for hx, hy, _ in hits], dtype=np.float64)
+        angh = np.arctan2(H[:, 1] - cy, H[:, 0] - cx)
+        Ho = H[np.argsort(angh)]                       # points ordered around the arc
+        W = 2                                          # window = 2*W+1 consecutive points
+        r_local = np.full(len(Ho), np.nan)
+        for i in range(len(Ho)):
+            win = Ho[[(i + k) % len(Ho) for k in range(-W, W + 1)]]
+            try:
+                _, _, rr = fit_circle(win)
+                if np.isfinite(rr):
+                    r_local[i] = rr
+            except Exception:
+                pass
+        is_round = np.abs(r_local - R_fixed) < 0.30 * R_fixed   # curvature matches limbus
+        round_pts = Ho[is_round]
+        n_round = int(len(round_pts))
+        for p, rnd in zip(Ho, is_round):               # recolor: round=green, deformed=red
+            cv2.circle(vis, (int(p[0]), int(p[1])), 3, (0, 255, 0) if rnd else (0, 0, 255), -1)
+        if n_round >= 4:
+            rc = fixed_radius_center_fit([(p[0], p[1]) for p in round_pts], R_fixed, (cx, cy))
+            round_dx, round_dy = float(rc[0] - cx), float(rc[1] - cy)
+            cv2.arrowedLine(vis, (int(cx), int(cy)), (int(rc[0]), int(rc[1])),
+                            (0, 255, 255), 2, cv2.LINE_AA, tipLength=0.3)   # displacement
+            cv2.drawMarker(vis, (int(rc[0]), int(rc[1])), (0, 255, 255), cv2.MARKER_STAR, 16, 2)
+        cv2.putText(vis, f"roundC dx:{round_dx:+4.1f} dy:{round_dy:+4.1f}  nR:{n_round}",
+                    (6, 102), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+
+    diag = {"arc_deg": arc_deg, "d_raw": d_raw, "d_ring": d_ring, "n_hits": len(hits),
+            "ell_ratio": ell_ratio, "ell_theta": ell_theta,
+            "ell_yaw": ell_yaw, "ell_pitch": ell_pitch,
+            "round_dx": round_dx, "round_dy": round_dy, "n_round": n_round}
+    return iris_frame, diam, conf, vis, diag
 
 
 # Display signs to align euler readout with intuitive head motion (selfie-mirrored image).
@@ -613,11 +776,17 @@ TEMPLES    = [127, 356]
 SKULL_IDX  = RIGHT_RING + LEFT_RING + MIDLINE + BROWS + TEMPLES
 
 
+_JET_LUT = cv2.applyColorMap(np.arange(256, dtype=np.uint8).reshape(256, 1),
+                              cv2.COLORMAP_JET).reshape(256, 3)
+
+
 def depth_color(z, zmin, zmax):
-    """Map landmark depth z to a JET color (near=red, far=blue)."""
+    """Map landmark depth z to a JET color (near=red, far=blue), via a precomputed LUT.
+    cv2.applyColorMap has fixed per-call overhead; calling it once per point (~100/frame
+    for the skull dots + temple curve) dominated frame time (~35ms/frame measured)."""
     t = (z - zmin) / (zmax - zmin + 1e-9)
-    px = np.array([[int(t * 255)]], dtype=np.uint8)
-    c = cv2.applyColorMap(px, cv2.COLORMAP_JET)[0, 0]
+    idx = int(np.clip(t * 255, 0, 255))
+    c = _JET_LUT[idx]
     return int(c[0]), int(c[1]), int(c[2])
 
 
@@ -683,8 +852,7 @@ def eye_debug(frame, pts_map, iris_idx, corners, label, forward=None):
     ch, cw = crop.shape[:2]
     if ch == 0 or cw == 0:
         return np.zeros((ZOOM_H, ZOOM_H * 2, 3), dtype=np.uint8)
-    scale = ZOOM_H / ch
-    crop = cv2.resize(crop, (int(cw * scale), ZOOM_H))
+    crop, scale = resize_to_zoom(crop, ch, cw)
 
     seed = (int((ix - x1) * scale), int((iy - y1) * scale))
     # eye-corner midpoint in crop coords (stable anchor for the eyeball center)
@@ -817,10 +985,20 @@ else:
     out_since = None      # monotonic time when gaze first went off-road (None = cleared)
     in_since = None       # monotonic time gaze came back on-road (for return hysteresis)
     alert_level = None    # current notification level: None | "warn" | "alert"
+    last_notify_mono = None   # monotonic time of the last OS notification (debounce)
     rppg = RPPGTracker()
     perclos_tr = PerclosTracker()
     drowsy_alerted = False   # estado p/ não spammar alerta de sonolência
     road = RoadFrame()    # learns the road center (neutral) from the gaze histogram
+
+    cone = cone_from_calib(load_cone_calib())    # lateral cone from saved corner calibration
+    calib_state = None      # None | "await_left" | "await_right"
+    calib_yaw_left = None
+    if cone is not None:
+        print(f"[cone-calib] loaded: center={cone['center']:+.1f} "
+              f"limL={cone['limit_left']:.1f} limR={cone['limit_right']:.1f}")
+    else:
+        print("[cone-calib] none saved — press 'v' to calibrate (falls back to symmetric YAW_LIMIT)")
 
     # --- session CSV log (long-duration acquisition) ---
     _log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
@@ -838,6 +1016,21 @@ else:
     _log_start = time.monotonic()
     _last_log_mono = 0.0
     print(f"[log] session CSV -> {_log_path}")
+
+    # --- diagnostic CSV (H1 vs H2 investigation): per-eye, per-frame ---
+    _diag_path = os.path.join(_log_dir, f"diag_{_stamp}.csv")
+    _diag_file = open(_diag_path, "w", newline="")
+    _diag_writer = csv.writer(_diag_file)
+    _diag_writer.writerow([
+        "elapsed_s", "phase", "tag", "arc_deg", "d_raw_px", "d_ring_px", "n_hits",
+        "globe_cx", "globe_cy", "globe_c_std", "globe_D", "globe_r_std",
+        "conf", "head_yaw", "head_pitch",
+        "ell_ratio", "ell_theta", "ell_yaw", "ell_pitch",
+        "round_dx", "round_dy", "n_round",
+    ])
+    _diag_file.flush()
+    diag_phase = "none"   # user-toggled maneuver marker: 1=A_headturn, 2=B_lookside, 0=none
+    print(f"[log] diagnostic CSV -> {_diag_path}  (keys: 1=headturn 2=lookside 0=none)")
 
     while True:
         ok, frame = cap.read()
@@ -914,11 +1107,43 @@ else:
                     cv2.circle(full, (int(A2[0]), int(A2[1])), 2, (0, 255, 0), -1)   # pole A
                     cv2.circle(full, (int(B2[0]), int(B2[1])), 2, (0, 220, 255), -1) # pole B
 
+                    # ── instrumentation: globe center/size stability (rolling std) ──
+                    gc2 = project3d(g["center"], w, h)
+                    GLOBE_C_HIST[tag].append((float(gc2[0]), float(gc2[1])))
+                    GLOBE_R_HIST[tag].append(float(g["D"]))
+                    if len(GLOBE_C_HIST[tag]) >= 5:
+                        _ca = np.array(GLOBE_C_HIST[tag])
+                        c_std = float(np.hypot(_ca[:, 0].std(), _ca[:, 1].std()))
+                        r_std = float(np.std(GLOBE_R_HIST[tag]))
+                    else:
+                        c_std = r_std = float("nan")
+                    cv2.putText(full, f"{tag} globeC std:{c_std:4.1f}px  D:{g['D']:4.0f} std:{r_std:4.1f}px",
+                                (16, 74 if tag == "R" else 92),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 220, 255), 1, cv2.LINE_AA)
+
                     # iris stamped on the globe: ray through detected iris ∩ sphere
                     det = detect_iris(stable, pts_map, iris_i, corners, debug=True)
                     if det:
-                        iris_xy, hvid_px, conf, eye_panel = det
+                        iris_xy, hvid_px, conf, eye_panel, diag = det
                         cv2.imshow("right_eye" if tag == "R" else "left_eye", eye_panel)
+                        # per-eye diagnostic row (H1 vs H2 investigation)
+                        _diag_writer.writerow([
+                            f"{now - _log_start:.2f}", diag_phase, tag,
+                            f"{diag['arc_deg']:.1f}", f"{diag['d_raw']:.2f}",
+                            f"{diag['d_ring']:.2f}", diag["n_hits"],
+                            f"{gc2[0]:.1f}", f"{gc2[1]:.1f}",
+                            f"{c_std:.2f}" if c_std == c_std else "",
+                            f"{g['D']:.1f}",
+                            f"{r_std:.2f}" if r_std == r_std else "",
+                            f"{conf:.3f}", f"{head_yaw:.1f}", f"{head_pitch:.1f}",
+                            f"{diag['ell_ratio']:.3f}" if diag['ell_ratio'] == diag['ell_ratio'] else "",
+                            f"{diag['ell_theta']:.1f}" if diag['ell_theta'] == diag['ell_theta'] else "",
+                            f"{diag['ell_yaw']:.1f}" if diag['ell_yaw'] == diag['ell_yaw'] else "",
+                            f"{diag['ell_pitch']:.1f}" if diag['ell_pitch'] == diag['ell_pitch'] else "",
+                            f"{diag['round_dx']:.2f}" if diag['round_dx'] == diag['round_dx'] else "",
+                            f"{diag['round_dy']:.2f}" if diag['round_dy'] == diag['round_dy'] else "",
+                            diag['n_round'],
+                        ])
                         ip = iris_on_globe(g["center"], g["D"] / 2.0, iris_xy, w, h)
                         if ip is not None:
                             col = (0, 255, 255) if conf >= CONF_MIN else (80, 80, 80)
@@ -945,13 +1170,18 @@ else:
                     tot_pitch_raw = HEAD_PITCH_SIGN * head_pitch + ep
                     raw_yaw, raw_pitch = tot_yaw_raw, tot_pitch_raw    # for manual seed key
 
-                    # learn the road center as the mode of the gaze histogram (RoadFrame)
+                    # learn the road center as the mode of the gaze histogram (RoadFrame);
+                    # yaw center/limits come from the corner calibration when available.
                     road.update(tot_yaw_raw, tot_pitch_raw)
-                    if road.confident:
+                    yaw_ready = cone is not None or road.confident
+                    pitch_ready = road.confident
+                    if cone is not None:
+                        yaw_c = tot_yaw_raw - cone["center"]
+                    elif road.confident:
                         yaw_c = tot_yaw_raw - road.anchor[0]
-                        pitch_c = tot_pitch_raw - road.anchor[1]
                     else:
-                        yaw_c = pitch_c = 0.0                          # still learning road center
+                        yaw_c = 0.0                                    # still learning road center
+                    pitch_c = (tot_pitch_raw - road.anchor[1]) if road.confident else 0.0
                     gdir_c = dir_from_angles(yaw_c, pitch_c)
 
                     o3 = to_cam3d(lms[NASION], w, h)
@@ -966,15 +1196,26 @@ else:
                                 (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
                     road_txt = (f"road y:{road.anchor[0]:+.0f} p:{road.anchor[1]:+.0f}"
                                 if road.confident else "road: LEARNING...")
+                    cone_txt = (f"cone L:{cone['limit_left']:.0f} R:{cone['limit_right']:.0f}"
+                                if cone is not None else "cone: none (v=calibrate)")
                     cv2.putText(full, f"EYE_GAIN:{EYE_GAIN:.2f} (k/j)  SMOOTH:{GAZE_ALPHA:.2f} ([/])  "
-                                      f"{road_txt}  c=seed",
+                                      f"{road_txt}  {cone_txt}  c=seed",
                                 (16, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+                    if calib_state == "await_left":
+                        cv2.putText(full, "CALIBRACAO: olhe pro canto mais a ESQUERDA de tudo, aperte ESPACO",
+                                    (16, h - 40), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
+                    elif calib_state == "await_right":
+                        cv2.putText(full, "CALIBRACAO: olhe pro canto mais a DIREITA de tudo, aperte ESPACO",
+                                    (16, h - 40), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
 
-                    # on/off-road decision: asymmetric cone around the learned road center
-                    off_road = road.confident and (
-                        abs(yaw_c) > YAW_LIMIT
-                        or pitch_c < -PITCH_UP_LIMIT
-                        or pitch_c > PITCH_DOWN_LIMIT)
+                    # on/off-road decision: yaw cone from calibration (or road-learned fallback),
+                    # pitch cone still fixed around the road-learned center
+                    yaw_lim_left = cone["limit_left"] if cone is not None else YAW_LIMIT
+                    yaw_lim_right = cone["limit_right"] if cone is not None else YAW_LIMIT
+                    off_road = (
+                        (yaw_ready and (yaw_c < -yaw_lim_left or yaw_c > yaw_lim_right))
+                        or (pitch_ready and (pitch_c < -PITCH_UP_LIMIT or pitch_c > PITCH_DOWN_LIMIT))
+                    )
                     log_yaw_c = yaw_c
                     log_pitch_c = pitch_c
                     log_off_road = int(off_road)
@@ -999,12 +1240,16 @@ else:
                 else:
                     new_level = None
                 if new_level != alert_level:
-                    if new_level == "alert":
-                        subprocess.Popen(["notify-send", "-u", "critical", "-t", "4000",
-                                          "Gaze Alert 🔴", f"OFF-ROAD {dwell:.0f}s — eyes on road"])
-                    elif new_level == "warn":
-                        subprocess.Popen(["notify-send", "-u", "normal", "-t", "3000",
-                                          "Gaze Warning 🟡", "Eyes drifting off road"])
+                    can_notify = (last_notify_mono is None
+                                  or now - last_notify_mono >= NOTIFY_COOLDOWN_SEC)
+                    if new_level in ("alert", "warn") and can_notify:
+                        if new_level == "alert":
+                            subprocess.Popen(["notify-send", "-u", "critical", "-t", "4000",
+                                              "Gaze Alert 🔴", f"OFF-ROAD {dwell:.0f}s — eyes on road"])
+                        else:
+                            subprocess.Popen(["notify-send", "-u", "normal", "-t", "3000",
+                                              "Gaze Warning 🟡", "Eyes drifting off road"])
+                        last_notify_mono = now
                     alert_level = new_level
 
                 if dwell > ALERT_SEC:
@@ -1039,13 +1284,21 @@ else:
                         f"{pcl:.3f}" if pcl is not None else "",
                     ])
                     _log_file.flush()
+                    _diag_file.flush()
 
+                cv2.putText(full, f"DIAG phase:{diag_phase}  (1=headturn 2=lookside 0=none)",
+                            (16, h - 64), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 220, 255), 1, cv2.LINE_AA)
                 cv2.imshow("explore", full)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q"):
                     break
+                elif key == ord("1"):
+                    diag_phase = "A_headturn"; print(f"[diag] phase -> {diag_phase}")
+                elif key == ord("2"):
+                    diag_phase = "B_lookside"; print(f"[diag] phase -> {diag_phase}")
+                elif key == ord("0"):
+                    diag_phase = "none"; print(f"[diag] phase -> {diag_phase}")
                 elif key == ord("d"):                        # dump rPPG/HRV diagnostic
-                    import json
                     _dump = "/tmp/claude-1002/-home-joaobornelli-Documents-Project-gaze-fatigue/9f404eb9-7a40-497d-9a6e-6d91dcfa40c4/scratchpad/rppg_dump.txt"
                     with open(_dump, "a") as _f:
                         _f.write(json.dumps(rppg.debug_snapshot(), default=str) + "\n")
@@ -1055,6 +1308,19 @@ else:
                     print(f"[rppg] method -> {rppg.method}")
                 elif key == ord("c") and gaze_dirs:
                     road.seed(raw_yaw, raw_pitch)            # install bootstrap: look at road, press c
+                elif key == ord("v"):
+                    calib_state = "await_left"
+                    print("[cone-calib] olhe pro canto mais a ESQUERDA de tudo, aperte ESPACO")
+                elif key == 32 and calib_state == "await_left" and gaze_dirs:
+                    calib_yaw_left = raw_yaw
+                    calib_state = "await_right"
+                    print("[cone-calib] olhe pro canto mais a DIREITA de tudo, aperte ESPACO")
+                elif key == 32 and calib_state == "await_right" and gaze_dirs:
+                    cone = cone_from_calib((calib_yaw_left, raw_yaw))
+                    save_cone_calib(calib_yaw_left, raw_yaw)
+                    calib_state = None
+                    print(f"[cone-calib] salvo: center={cone['center']:+.1f} "
+                          f"limL={cone['limit_left']:.1f} limR={cone['limit_right']:.1f}")
                 elif key == ord("."):
                     PITCH_GAIN += 0.5
                 elif key == ord(","):
@@ -1075,6 +1341,12 @@ else:
                     GAZE_ALPHA = min(GAZE_ALPHA + 0.05, 1.0)
                 elif key == ord("["):
                     GAZE_ALPHA = max(GAZE_ALPHA - 0.05, 0.05)
+                elif key == ord("m"):
+                    SHARPEN_AMT = min(SHARPEN_AMT + 0.25, 4.0)
+                elif key == ord("n"):
+                    SHARPEN_AMT = max(SHARPEN_AMT - 0.25, 0.0)
+                elif key == ord("e"):
+                    CLAHE_ON = not CLAHE_ON
                 continue
 
             pts_map = {i: (int(lms[i].x * w), int(lms[i].y * h))
@@ -1142,6 +1414,7 @@ else:
             GAZE_SY = -GAZE_SY
     cap.release()
     _log_file.close()
+    _diag_file.close()
     detector.close()
 
 cv2.destroyAllWindows()
