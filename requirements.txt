@@ -1,0 +1,10 @@
+opencv-python==4.13.0.92
+mediapipe==0.10.35
+numpy==2.4.6
+scipy==1.18.0
+onnxruntime==1.27.0
+PyWavelets==1.9.0
+kymatio==0.3.0
+omegaconf==2.3.1
+ptgaze==0.2.8
+uniface==3.7.1
