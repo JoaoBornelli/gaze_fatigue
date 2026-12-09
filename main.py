@@ -39,12 +39,14 @@ SESSIONS_DIR = "sessions"
 FOREHEAD        = 10    # top of the face midline
 CHIN            = 152   # bottom of the face midline
 NOSE_TIP        = 1
-RIGHT_EYE_OUTER = 33    # subject's right eye (image-left when mirrored)
+# RIGHT_* is the image-left eye of the mirrored frame, which is the user's LEFT eye.
+# MediaPipe calls it "right" because its indices refer to the unmirrored image. LEFT_* is the inverse.
+RIGHT_EYE_OUTER = 33    # user's left eye
 RIGHT_EYE_INNER = 133
-LEFT_EYE_OUTER  = 263   # subject's left eye
+LEFT_EYE_OUTER  = 263   # user's right eye
 LEFT_EYE_INNER  = 362
-RIGHT_IRIS      = 468   # iris center, subject's right eye
-LEFT_IRIS       = 473   # iris center, subject's left eye
+RIGHT_IRIS      = 468   # iris center, user's left eye
+LEFT_IRIS       = 473   # iris center, user's right eye
 
 AXIS_LEN = 90  # gizmo axis length in pixels
 
@@ -435,6 +437,12 @@ def write_session(complete):
     """
     s = SCREEN_CAL["session"]
     d = s["dir"]
+    i = SCREEN_CAL["idx"]
+    # an interrupted session can stop inside a target: its frames are in frames.csv,
+    # so it needs its line in targets.csv too (valid 0, no answer)
+    if not complete and s["rows"] and s["rows"][-1][2] == i and all(t[0] != i for t in s["targets"]):
+        x, y, block = SCREEN_CAL["points"][i]
+        s["targets"].append((i, block, x, y, s["arrows"][i], "", 0))
     lms = np.array(s["lms"], np.float32).reshape(-1, 478, 3)
     # shortcut: uma queda do processo perde os .npy, gravar em partes se isso acontecer
     np.save(f"{d}/landmarks.npy", lms)
@@ -598,14 +606,17 @@ def run_screen_calibration(canvas, gaze_dir, origin_xy, w, obs, key):
             pad = 0.2 * (hi - lo)
             x0, y0 = np.maximum(lo - pad, 0).astype(int)
             x1, y1 = np.minimum(hi + pad, (W, H)).astype(int)
-            fid = len(s["rows"])
-            cv.imwrite(f"{s['dir']}/faces/{fid:06d}.jpg", obs["clean"][y0:y1, x0:x1],
-                       [cv.IMWRITE_JPEG_QUALITY, 95])
-            s["rows"].append((fid, int((obs["t"] - s["t0"]) * 1000), sc["idx"], phase,
-                              x0, y0, x1 - x0, y1 - y0,
-                              "" if feat is None else feat[0], "" if feat is None else feat[1]))
-            s["lms"].append(obs["lm"])
-            s["mats"].append(obs["matrix"])
+            if x1 <= x0 or y1 <= y0:   # empty crop: cv.imwrite would raise, so count it as no face
+                s["no_face"] += 1
+            else:
+                fid = len(s["rows"])
+                cv.imwrite(f"{s['dir']}/faces/{fid:06d}.jpg", obs["clean"][y0:y1, x0:x1],
+                           [cv.IMWRITE_JPEG_QUALITY, 95])
+                s["rows"].append((fid, int((obs["t"] - s["t0"]) * 1000), sc["idx"], phase,
+                                  x0, y0, x1 - x0, y1 - y0,
+                                  "" if feat is None else feat[0], "" if feat is None else feat[1]))
+                s["lms"].append(obs["lm"])
+                s["mats"].append(obs["matrix"])
 
     if answer or f >= CAL_SETTLE + CAL_COLLECT + (ARROW_FRAMES if s is not None else 0):
         if block == "calib" and sc["samples"]:
@@ -763,8 +774,6 @@ def main():
         cv.imshow("gaze", canvas)
         key = cv.waitKey(1) & 0xFF
         if key == ord("q"):
-            if SCREEN_CAL["session"] is not None:
-                write_session(False)
             break
         if SCREEN_CAL["session"] is not None:
             continue                           # c, v, p and g do nothing during G
@@ -802,6 +811,10 @@ def main():
                          "cal": {"tune": None, "offsets": None, "screen_map": None}})
             print(f"\nsessao G em {d}")
 
+    # any exit from the loop (q, or the camera stopping) saves an open session;
+    # a finished session already set session to None in run_screen_calibration
+    if SCREEN_CAL["session"] is not None:
+        write_session(False)
     cap.release()
     detector.close()
     cv.destroyAllWindows()
