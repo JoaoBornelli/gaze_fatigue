@@ -23,6 +23,8 @@ O modelo `face_landmarker.task` está no repo (copiado do projeto rPPG_Estudo).
 | `G` | **Coleta com alvo em mm**: escala da íris, os 9 pontos do `P` e 3 blocos de 30 alvos sorteados (cabeça parada, em movimento, distância variável). Responda a seta com `F` (esquerda) ou `J` (direita). Grava a sessão e mostra o erro do modelo atual |
 | `Q` | Sai |
 
+A janela abre em tela cheia. O app mostra na tela as instruções de cada etapa e a tecla a apertar.
+
 A calibração persiste em `calibration.json` (gitignored — é estado pessoal,
 por usuário/câmera).
 

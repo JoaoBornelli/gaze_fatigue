@@ -16,6 +16,7 @@ STEP 2: 3D eyeball spheres anchored to the head frame.
 import csv
 import json
 import os
+import textwrap
 import time
 
 import cv2 as cv
@@ -34,6 +35,12 @@ SCALE_DIST_MM = 500.0         # eye-to-camera distance in the scale step
 N_PER_BLOCK = 30              # random targets per G block
 ARROW_FRAMES = 45             # max time to answer the arrow (~1.5 s)
 SESSIONS_DIR = "sessions"
+# screen resolution in logical pixels (xrandr). With FREERATIO Qt stretches the canvas
+# over the whole window; the mm rule uses normalized positions, so it stays exact.
+CANVAS_SIZE = (1536, 960)
+LINE_H = 36                   # height of one on-screen text line, in canvas pixels
+# result message of the last action, shown in the live-mode panel until `until`
+MSG = {"text": None, "until": 0.0}
 
 # ── landmark indices ──────────────────────────────────────────────────────────
 FOREHEAD        = 10    # top of the face midline
@@ -125,18 +132,38 @@ SCREEN_CAL = {
     "map": None,       # 3x2 affine matrix, fitted
     "points": [],      # (x_norm, y_norm, block) per target
     "session": None,   # G session state (None during P and live mode)
-    "wait": None,      # instruction text while waiting for SPACE (G only)
+    "wait": None,      # instruction lines while waiting for SPACE (G only)
     "scale": None,     # landmarks of the scale step (None outside it)
 }
 CAL_POINTS = [(x, y) for y in (0.12, 0.50, 0.88) for x in (0.08, 0.50, 0.92)]
 CAL_SETTLE = 25    # frames to let the eye land on the target (~0.8s)
 CAL_COLLECT = 35   # frames of samples per target (~1.2s)
+_ARROW_LINES = [
+    "No fim de cada alvo aparece uma seta pequena no centro:",
+    "seta para a ESQUERDA: aperte F    seta para a DIREITA: aperte J",
+    "Aperte ESPACO para comecar.",
+]
 G_TEXT = {
-    "escala": "Olhos a 50 cm da camera (trena). Olhe para a lente e aperte ESPACO.",
-    "parada": "Cabeca parada. Olhe para cada alvo.",
-    "movimento": "Mova a cabeca devagar (lados, cima, baixo, inclinar). Olho sempre no alvo.",
-    "distancia": "Aproxime e afaste o rosto devagar. Olho sempre no alvo.",
+    "escala": [
+        "Etapa 1/5 - Escala",
+        "1. Sente com os OLHOS a 50 cm da camera. Meca com uma trena.",
+        "2. Olhe para a LENTE da camera.",
+        "3. Aperte ESPACO e fique parado por 1 segundo.",
+        "Q sai e grava o que ja foi coletado.",
+    ],
+    "calib": ["Etapa 2/5 - Calibracao (9 alvos)",
+              "Olhe para o CENTRO de cada alvo. Cabeca parada."] + _ARROW_LINES,
+    "parada": ["Etapa 3/5 - Cabeca parada (30 alvos)",
+               "Cabeca PARADA. Olhe para o CENTRO de cada alvo."] + _ARROW_LINES,
+    "movimento": ["Etapa 4/5 - Cabeca em movimento (30 alvos)",
+                  "Mova a cabeca DEVAGAR: lados, cima, baixo, inclinar.",
+                  "Mantenha o olho no CENTRO do alvo."] + _ARROW_LINES,
+    "distancia": ["Etapa 5/5 - Distancia (30 alvos)",
+                  "Aproxime e afaste o rosto da tela DEVAGAR.",
+                  "Mantenha o olho no CENTRO do alvo."] + _ARROW_LINES,
 }
+G_STEP = {"calib": "Etapa 2/5 Calibracao", "parada": "Etapa 3/5 Cabeca parada",
+          "movimento": "Etapa 4/5 Cabeca em movimento", "distancia": "Etapa 5/5 Distancia"}
 
 # Approximate webcam focal length in image-width units (~60° horizontal FOV).
 FOCAL = 0.9
@@ -433,7 +460,8 @@ def draw_gaze_point(canvas, gaze_dir, origin_xy, w):
 def write_session(complete):
     """
     Write the G session folder (meta, targets, frames, .npy) and, when the
-    map was fitted in this session, the error report of the current model.
+    map was fitted in this session, the error report of the current model
+    (returned; None without a map).
     """
     s = SCREEN_CAL["session"]
     d = s["dir"]
@@ -478,7 +506,7 @@ def write_session(complete):
         }, f, indent=2)
 
     if cal["screen_map"] is None:      # no map fitted in this session: nothing to score
-        return
+        return None
 
     # Error of the current model: prediction vs target, frames with a valid
     # answer in the collect and arrow phases.
@@ -524,6 +552,7 @@ def write_session(complete):
               f"{fmt(st['median_deg']):>7s} {fmt(st['p90_deg']):>7s}"
               + ("  (in_sample)" if st.get("in_sample") else ""))
     print(f"relatorio em {d}/report.json")
+    return report
 
 
 def run_screen_calibration(canvas, gaze_dir, origin_xy, w, obs, key):
@@ -541,14 +570,11 @@ def run_screen_calibration(canvas, gaze_dir, origin_xy, w, obs, key):
     sc = SCREEN_CAL
     s = sc["session"]
     ch, cw = canvas.shape[:2]
-    font = cv.FONT_HERSHEY_SIMPLEX
     if s is not None:
         s["canvas"] = (cw, ch)
 
     if sc["wait"] is not None:                    # instruction screen, G only
-        cv.putText(canvas, sc["wait"], (20, ch // 2), font, 0.8, (255, 255, 255), 2, cv.LINE_AA)
-        cv.putText(canvas, "ESPACO para continuar", (20, ch // 2 + 40), font, 0.7,
-                   (0, 200, 255), 2, cv.LINE_AA)
+        draw_status(canvas, sc["wait"], (60, (ch - LINE_H * len(sc["wait"])) // 2))
         if key == 32:
             sc["wait"] = None
             if s["iris_ref"] is None:             # the first screen precedes the scale step
@@ -556,14 +582,15 @@ def run_screen_calibration(canvas, gaze_dir, origin_xy, w, obs, key):
         return
 
     if sc["scale"] is not None:                   # scale step: iris size at SCALE_DIST_MM
-        cv.putText(canvas, f"medindo a iris  ({len(sc['scale'])}/30)", (20, ch // 2), font,
-                   0.8, (0, 200, 255), 2, cv.LINE_AA)
+        draw_status(canvas, [f"Etapa 1/5 - Medindo... fique parado olhando a LENTE ({len(sc['scale'])}/30)"],
+                    (60, (ch - LINE_H) // 2))
         if obs is not None:
             sc["scale"].append(obs["lm"])
         if len(sc["scale"]) >= 30:
             diam = iris_diameters(np.array(sc["scale"]), s["capture_w"], s["capture_h"])
             s["iris_ref"] = np.median(diam, axis=0)
             sc["scale"] = None
+            sc["wait"] = G_TEXT["calib"]
         return
 
     x, y, block = sc["points"][sc["idx"]]
@@ -587,9 +614,15 @@ def run_screen_calibration(canvas, gaze_dir, origin_xy, w, obs, key):
     else:
         cv.circle(canvas, (tx, ty), 4, (0, 200, 255), -1, cv.LINE_AA)
     in_block = [i for i, p in enumerate(sc["points"]) if p[2] == block]
-    label = "olhe para o alvo" if s is None else block
-    cv.putText(canvas, f"{label}  ({sc['idx'] - in_block[0] + 1}/{len(in_block)})",
-               (20, ch - 24), font, 0.7, (0, 200, 255), 2, cv.LINE_AA)
+    i_in = sc["idx"] - in_block[0] + 1
+    if s is None:
+        lines = ["P - Calibracao de tela: olhe para o CENTRO do alvo ate ele pular.",
+                 f"Mantenha a cabeca parada.   Alvo {i_in}/{len(in_block)}   Q sai"]
+    else:
+        lines = [f"{G_STEP[block]} - alvo {i_in}/{len(in_block)}   seta: F esquerda, J direita   Q sai"]
+        if obs is None:
+            draw_status(canvas, ["ROSTO NAO DETECTADO - volte para a frente da camera"], (20, 20), (0, 0, 255))
+    draw_status(canvas, lines, (20, ch - 20 - LINE_H * len(lines)))
 
     feat = gaze_features(origin_xy, gaze_dir, w) if gaze_dir is not None else None
     if phase == "collect" and feat is not None:
@@ -639,24 +672,39 @@ def run_screen_calibration(canvas, gaze_dir, origin_xy, w, obs, key):
                 sc["map"], *_ = np.linalg.lstsq(X, Y, rcond=None)
                 save_calibration()
                 print("mapa de tela ajustado e salvo")
+                MSG.update(text="Mapa de tela ajustado.", until=time.monotonic() + 5)
                 if s is not None:
                     s["cal"] = {"tune": dict(TUNE), "offsets": CAL["offsets"],
                                 "screen_map": sc["map"].tolist()}
             else:
                 print("\namostras insuficientes — repita a calibracao (P/G)")
+                MSG.update(text="Poucos alvos com amostra: aperte P (ou G) de novo.",
+                           until=time.monotonic() + 5)
                 nxt = None             # ends the session
 
         if nxt is None:
             if s is not None:
-                write_session(sc["idx"] >= len(sc["points"]))
+                report = write_session(sc["idx"] >= len(sc["points"]))
+                if report is not None:
+                    med = [report.get(b, {}).get("median_mm") for b in ("parada", "movimento", "distancia")]
+                    med = ["-" if v is None else f"{v:.1f}" for v in med]
+                    MSG.update(text=f"Sessao gravada em {s['dir']}. Erro mediano: parada {med[0]} mm, "
+                                    f"movimento {med[1]} mm, distancia {med[2]} mm.",
+                               until=time.monotonic() + 5)
             sc.update(active=False, idx=0, data=[], session=None)
         elif ended:
             sc["wait"] = G_TEXT[nxt]
 
 
-def draw_status(frame, text):
-    cv.putText(frame, text, (20, 40), cv.FONT_HERSHEY_SIMPLEX, 0.7,
-               (0, 255, 0), 2, cv.LINE_AA)
+def draw_status(img, lines, pos, color=(255, 255, 255)):
+    """Draw text lines one under the other, each on a dark box to read over the camera image."""
+    x, y = pos
+    for i, line in enumerate(lines):
+        (tw, _), _ = cv.getTextSize(line, cv.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+        top = y + i * LINE_H
+        cv.rectangle(img, (x - 8, top), (x + tw + 8, top + LINE_H - 2), (30, 30, 30), -1)
+        cv.putText(img, line, (x, top + LINE_H - 10), cv.FONT_HERSHEY_SIMPLEX, 0.8,
+                   color, 2, cv.LINE_AA)
 
 
 def draw_yaw_debug(frame, forward):
@@ -687,6 +735,10 @@ def main():
 
     # FREERATIO: the image fills the window, no bars. GUI_NORMAL: no Qt toolbar.
     cv.namedWindow("gaze", cv.WINDOW_NORMAL | cv.WINDOW_FREERATIO | cv.WINDOW_GUI_NORMAL)
+    cw, ch = CANVAS_SIZE
+    # Qt ignores the full-screen request made before the window is shown
+    cv.imshow("gaze", np.zeros((ch, cw, 3), np.uint8))
+    cv.waitKey(30)
     cv.setWindowProperty("gaze", cv.WND_PROP_FULLSCREEN, cv.WINDOW_FULLSCREEN)
 
     print("Running — Q sai | C neutro | V vertical | P calibra tela | G coleta")
@@ -711,7 +763,6 @@ def main():
 
         frame = bgr  # draw directly over the camera view
         h, w = frame.shape[:2]
-        info = f"  {cap_w}x{cap_h}  {fps:.0f} fps"
 
         raw_offsets = avg_gaze = avg_origin = obs = None
         if result.face_landmarks:
@@ -732,29 +783,22 @@ def main():
                     forward = axes[2]
                     sin_pitch = -forward[1]  # image y is down; up = negative
                     REC["data"].append((sin_pitch, residual_y))
-                    cv.putText(frame, f"REC {len(REC['data'])}/{REC_FRAMES} — acene SIM olhando p/ lente",
-                               (20, 110), cv.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, cv.LINE_AA)
                     if len(REC["data"]) >= REC_FRAMES:
                         REC["active"] = False
                         xs, ys = np.array(REC["data"]).T
                         if np.var(xs) < 1e-4:
                             print("\npouca variacao de pitch — acene mais, tente de novo (V)")
+                            MSG.update(text="Pouca variacao: acene mais e aperte V de novo.",
+                                       until=time.monotonic() + 5)
                         else:
                             b = float(np.cov(xs, ys)[0, 1] / np.var(xs))
                             TUNE["depth_v"] += b
                             save_calibration()
                             print(f"slope={b:+.3f} → depth_v ajustado para {TUNE['depth_v']:.2f}")
-            status = "face detected"
-            status += "  [calibrado]" if CAL["offsets"] else "  [C = calibrar olhando p/ camera]"
-            draw_status(frame, status + info)
-        else:
-            draw_status(frame, "no face" + info)
+                            MSG.update(text=f"Vertical ajustado: depth_v = {TUNE['depth_v']:.2f}.",
+                                       until=time.monotonic() + 5)
 
-        # Canvas: black background the size of the window area. The window area
-        # may only reach full screen a few frames after the start, so read it
-        # every frame.
-        _, _, rw, rh = cv.getWindowImageRect("gaze")
-        cw, ch = (rw, rh) if rw > 0 and rh > 0 else (w, h)
+        # Canvas: black background of fixed size, stretched by Qt over the window.
         canvas = np.zeros((ch, cw, 3), np.uint8)
         if not in_g:                           # G shows no camera image
             scale = min(cw / w, ch / h)
@@ -762,6 +806,38 @@ def main():
             x0, y0 = (cw - nw) // 2, (ch - nh) // 2
             canvas[y0:y0 + nh, x0:x0 + nw] = cv.resize(frame, (nw, nh))
         cv.rectangle(canvas, (0, 0), (cw - 1, ch - 1), (128, 128, 128), 1)
+
+        # Live-mode panel (drawn on the canvas, after the camera image); hidden during P and G.
+        if not SCREEN_CAL["active"]:
+            if REC["active"]:
+                draw_status(canvas, ["V - Calibracao vertical",
+                                     "Olhe para a LENTE da camera e acene SIM devagar",
+                                     "(cabeca para cima e para baixo) ate o contador chegar ao fim.",
+                                     f"Gravando {len(REC['data'])}/{REC_FRAMES}"], (20, 20))
+            else:
+                face = bool(result.face_landmarks)
+                if not face:
+                    nxt_step = "Posicione o rosto na frente da camera."
+                elif CAL["offsets"] is None:
+                    nxt_step = "Aperte C de frente, olhando para a LENTE."
+                elif SCREEN_CAL["map"] is None:
+                    nxt_step = "Aperte P para calibrar a tela."
+                else:
+                    nxt_step = "Aperte G para gravar uma sessao de coleta."
+                panel = [f"Status: {'rosto OK' if face else 'SEM ROSTO'}"
+                         f" | neutro (C): {'falta' if CAL['offsets'] is None else 'feito'}"
+                         f" | tela (P): {'falta' if SCREEN_CAL['map'] is None else 'feito'}"
+                         f" | {cap_w}x{cap_h} {fps:.0f} fps",
+                         f"Proximo passo: {nxt_step}",
+                         "C  neutro: de frente, olhe para a LENTE e aperte C",
+                         "V  vertical (opcional): aperte V e acene SIM olhando a LENTE",
+                         "P  tela: 9 alvos, olhe o centro de cada um ate ele pular",
+                         "G  coleta guiada com alvos (cerca de 5 min)",
+                         "Q  sair"]
+                draw_status(canvas, panel, (20, 20))
+                if MSG["text"] is not None and time.monotonic() < MSG["until"]:
+                    draw_status(canvas, textwrap.wrap(MSG["text"], 70),
+                                (20, 20 + LINE_H * len(panel)), (0, 255, 255))
 
         if in_g:
             SCREEN_CAL["session"]["fps"].append(fps)
@@ -777,10 +853,15 @@ def main():
             break
         if SCREEN_CAL["session"] is not None:
             continue                           # c, v, p and g do nothing during G
-        if key == ord("c") and raw_offsets is not None:
-            CAL["offsets"] = raw_offsets
-            save_calibration()
-            print(f"calibrado: {raw_offsets}")
+        if key == ord("c"):
+            if raw_offsets is not None:
+                CAL["offsets"] = raw_offsets
+                save_calibration()
+                print(f"calibrado: {raw_offsets}")
+                MSG.update(text="Neutro calibrado.", until=time.monotonic() + 5)
+            else:
+                MSG.update(text="Sem rosto: posicione o rosto e aperte C de novo.",
+                           until=time.monotonic() + 5)
         if key == ord("v"):
             REC["active"] = True
             REC["data"] = []
