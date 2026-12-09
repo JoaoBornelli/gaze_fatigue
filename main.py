@@ -13,8 +13,10 @@ STEP 2: 3D eyeball spheres anchored to the head frame.
           -forward by the eyeball radius
         - gaze ray = center → iris, extended outward
 """
+import csv
 import json
 import os
+import time
 
 import cv2 as cv
 import mediapipe as mp
@@ -24,6 +26,14 @@ from mediapipe.tasks.python import vision
 
 MODEL_PATH = "face_landmarker.task"
 FRAME_MS = 33  # ~30 fps
+
+CAPTURE_SIZE = (1920, 1080)   # largest MJPG mode of the webcam
+SCREEN_MM = (345.0, 215.0)    # lit area of the 16" 16:10 screen (width, height)
+CAM_ABOVE_MM = 4.0            # camera at the center, 4 mm above the lit area's top edge
+SCALE_DIST_MM = 500.0         # eye-to-camera distance in the scale step
+N_PER_BLOCK = 30              # random targets per G block
+ARROW_FRAMES = 45             # max time to answer the arrow (~1.5 s)
+SESSIONS_DIR = "sessions"
 
 # ── landmark indices ──────────────────────────────────────────────────────────
 FOREHEAD        = 10    # top of the face midline
@@ -98,21 +108,33 @@ POINT_GAIN = 1.0
 POINT_ALPHA = 0.35
 _point_ema = {"xy": None}
 
-# ── screen calibration (press P) ──────────────────────────────────────────────
-# Shows 9 targets in a 3x3 grid; user looks at each one. Collects the gaze
+# ── screen calibration (press P) and data collection (press G) ────────────────
+# P shows 9 targets in a 3x3 grid; user looks at each one. Collects the gaze
 # tangents per target and fits an affine map (tan_x, tan_y) → normalized
-# screen position by least squares. Replaces the POINT_GAIN heuristic.
+# canvas position by least squares. Replaces the POINT_GAIN heuristic.
+# G runs the same calib block, then 3 blocks of random targets, and records
+# every frame with the target position in mm (see write_session).
 SCREEN_CAL = {
     "active": False,
     "idx": 0,          # current target
-    "frames": 0,       # frames at current target (settle + collect)
+    "frames": 0,       # frames at current target (settle + collect + arrow)
     "samples": [],     # gaze tangents collected at current target
     "data": [],        # (target_norm, mean_tangent) pairs
     "map": None,       # 3x2 affine matrix, fitted
+    "points": [],      # (x_norm, y_norm, block) per target
+    "session": None,   # G session state (None during P and live mode)
+    "wait": None,      # instruction text while waiting for SPACE (G only)
+    "scale": None,     # landmarks of the scale step (None outside it)
 }
 CAL_POINTS = [(x, y) for y in (0.12, 0.50, 0.88) for x in (0.08, 0.50, 0.92)]
 CAL_SETTLE = 25    # frames to let the eye land on the target (~0.8s)
 CAL_COLLECT = 35   # frames of samples per target (~1.2s)
+G_TEXT = {
+    "escala": "Olhos a 50 cm da camera (trena). Olhe para a lente e aperte ESPACO.",
+    "parada": "Cabeca parada. Olhe para cada alvo.",
+    "movimento": "Mova a cabeca devagar (lados, cima, baixo, inclinar). Olho sempre no alvo.",
+    "distancia": "Aproxime e afaste o rosto devagar. Olho sempre no alvo.",
+}
 
 # Approximate webcam focal length in image-width units (~60° horizontal FOV).
 FOCAL = 0.9
@@ -135,6 +157,16 @@ def gaze_features(origin_xy, gaze_dir, w):
     tan_y = gaze_dir[1] / -gaze_dir[2]
     return np.array([(origin_xy[0] + FOCAL * w * tan_x) / w,
                      (origin_xy[1] + FOCAL * w * tan_y) / w])
+
+def iris_diameters(lms, w, h):
+    """
+    Horizontal iris diameter in capture pixels, shape (..., 2) = [right, left].
+    `lms` is (..., 478, 3), normalized as MediaPipe delivers it.
+    """
+    a = lms[..., [469, 474], :2] * (w, h)
+    b = lms[..., [471, 476], :2] * (w, h)
+    return np.linalg.norm(a - b, axis=-1)
+
 
 # Per-eye neutral-gaze calibration (angle kappa): each person's iris rest
 # position is offset from the eye-corner midpoint, horizontally AND
@@ -365,22 +397,24 @@ def draw_eyeballs(frame, lm_list, axes, w, h):
     return raw_offsets, float(np.mean(residuals_y)), avg_gaze, avg_origin
 
 
-def draw_gaze_point(frame, gaze_dir, origin_xy, w, h):
+def draw_gaze_point(canvas, gaze_dir, origin_xy, w):
     """
-    Map the gaze ray (origin + direction) to a screen point and draw it.
+    Map the gaze ray (origin + direction) to a canvas point and draw it.
     Uses the calibrated affine map when present; EMA-smoothed.
+    `w` is the camera frame width (feature scale); the canvas has its own size.
     """
+    h_c, w_c = canvas.shape[:2]
     feat = gaze_features(origin_xy, gaze_dir, w)
     if feat is None:                # gaze not toward the camera — skip
         return
 
     if SCREEN_CAL["map"] is not None:
-        # Calibrated affine map: [sx, sy, 1] @ M → normalized screen pos
+        # Calibrated affine map: [sx, sy, 1] @ M → normalized canvas pos
         nx, ny = np.array([feat[0], feat[1], 1.0]) @ SCREEN_CAL["map"]
-        target = np.array([nx * w, ny * h])
+        target = np.array([nx * w_c, ny * h_c])
     else:
-        target = np.array([feat[0] * w * POINT_GAIN,
-                           feat[1] * w * POINT_GAIN])
+        target = np.array([feat[0] * w_c * POINT_GAIN,
+                           feat[1] * w_c * POINT_GAIN])
 
     if _point_ema["xy"] is None:
         _point_ema["xy"] = target
@@ -388,56 +422,225 @@ def draw_gaze_point(frame, gaze_dir, origin_xy, w, h):
         _point_ema["xy"] = (1 - POINT_ALPHA) * _point_ema["xy"] + POINT_ALPHA * target
     p = _point_ema["xy"]
 
-    px = int(np.clip(p[0], 12, w - 12))
-    py = int(np.clip(p[1], 12, h - 12))
-    cv.circle(frame, (px, py), 12, (0, 60, 255), -1, cv.LINE_AA)
-    cv.circle(frame, (px, py), 14, (255, 255, 255), 2, cv.LINE_AA)
+    px = int(np.clip(p[0], 12, w_c - 12))
+    py = int(np.clip(p[1], 12, h_c - 12))
+    cv.circle(canvas, (px, py), 12, (0, 60, 255), -1, cv.LINE_AA)
+    cv.circle(canvas, (px, py), 14, (255, 255, 255), 2, cv.LINE_AA)
 
 
-def run_screen_calibration(frame, gaze_dir, origin_xy, w, h):
+def write_session(complete):
     """
-    One frame of the 9-point screen calibration state machine.
+    Write the G session folder (meta, targets, frames, .npy) and, when the
+    map was fitted in this session, the error report of the current model.
+    """
+    s = SCREEN_CAL["session"]
+    d = s["dir"]
+    lms = np.array(s["lms"], np.float32).reshape(-1, 478, 3)
+    # shortcut: uma queda do processo perde os .npy, gravar em partes se isso acontecer
+    np.save(f"{d}/landmarks.npy", lms)
+    np.save(f"{d}/head_matrix.npy", np.array(s["mats"], np.float32).reshape(-1, 4, 4))
 
-    Per target: CAL_SETTLE frames to land the eye, then CAL_COLLECT frames
-    collecting gaze tangents. After the last target, fit the affine map by
+    with open(f"{d}/frames.csv", "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["frame_id", "t_ms", "target_id", "phase", "crop_x", "crop_y",
+                     "crop_w", "crop_h", "feat_x", "feat_y"])
+        wr.writerows(s["rows"])
+    with open(f"{d}/targets.csv", "w", newline="") as f:
+        wr = csv.writer(f)
+        wr.writerow(["target_id", "block", "x_norm", "y_norm", "x_mm", "y_mm",
+                     "arrow", "key", "valid"])
+        for tid, block, x, y, arrow, key, valid in s["targets"]:
+            wr.writerow([tid, block, x, y, (x - 0.5) * SCREEN_MM[0],
+                         CAM_ABOVE_MM + y * SCREEN_MM[1], arrow, key, valid])
+
+    cal = s["cal"]
+    with open(f"{d}/meta.json", "w") as f:
+        json.dump({
+            "session": os.path.basename(d), "seed": s["seed"], "complete": complete,
+            "capture_w": s["capture_w"], "capture_h": s["capture_h"],
+            "fps_mean": float(np.mean(s["fps"])) if s["fps"] else None,
+            "flipped": True,    # frames and landmarks come from the mirrored image
+            "canvas_w": s["canvas"][0], "canvas_h": s["canvas"][1],
+            "screen_mm": list(SCREEN_MM), "cam_above_mm": CAM_ABOVE_MM,
+            "scale_dist_mm": SCALE_DIST_MM,
+            "iris_ref_px": None if s["iris_ref"] is None else s["iris_ref"].tolist(),
+            "settle": CAL_SETTLE, "collect": CAL_COLLECT, "arrow_frames": ARROW_FRAMES,
+            "tune": cal["tune"], "offsets": cal["offsets"], "screen_map": cal["screen_map"],
+            "frames_no_face": s["no_face"],
+        }, f, indent=2)
+
+    if cal["screen_map"] is None:      # no map fitted in this session: nothing to score
+        return
+
+    # Error of the current model: prediction vs target, frames with a valid
+    # answer in the collect and arrow phases.
+    M = np.array(cal["screen_map"])
+    iris_ref = float(np.mean(s["iris_ref"]))
+    iris_px = iris_diameters(lms, s["capture_w"], s["capture_h"]).mean(axis=1)
+    tgt = {t[0]: t for t in s["targets"]}
+    err = {}
+    for r, ipx in zip(s["rows"], iris_px):
+        t = tgt.get(r[2])
+        if t is None or not t[6] or r[3] == "settle" or r[8] == "":
+            continue
+        nx, ny = np.array([r[8], r[9], 1.0]) @ M
+        # the mm origin (lens) cancels in the difference
+        err_mm = float(np.hypot((nx - t[2]) * SCREEN_MM[0], (ny - t[3]) * SCREEN_MM[1]))
+        dist_mm = SCALE_DIST_MM * iris_ref / ipx
+        # shortcut: ignora a inclinação da linha de visada sobre a tela, a medida certa vem com o rótulo por olho do treino
+        e = err.setdefault(t[1], {"mm": [], "deg": []})
+        e["mm"].append(err_mm)
+        e["deg"].append(float(np.degrees(np.arctan(err_mm / dist_mm))))
+
+    report = {}
+    for b in dict.fromkeys(t[1] for t in s["targets"]):
+        e = err.get(b, {"mm": [], "deg": []})
+        st = {"n_targets_valid": sum(1 for t in s["targets"] if t[1] == b and t[6]),
+              "n_targets": sum(1 for t in s["targets"] if t[1] == b),
+              "n_frames": len(e["mm"])}
+        for unit, v in e.items():
+            st[f"median_{unit}"] = float(np.median(v)) if v else None
+            st[f"p90_{unit}"] = float(np.percentile(v, 90)) if v else None
+        if b == "calib":
+            st["in_sample"] = True     # the map was fitted on this block
+        report[b] = st
+    with open(f"{d}/report.json", "w") as f:
+        json.dump(report, f, indent=2)
+
+    fmt = lambda v: "    -" if v is None else f"{v:5.1f}"
+    print(f"\n{'bloco':10s} {'alvos':>7s} {'quadros':>8s} {'mm med':>7s} {'mm p90':>7s} "
+          f"{'gr med':>7s} {'gr p90':>7s}")
+    for b, st in report.items():
+        print(f"{b:10s} {st['n_targets_valid']:>3d}/{st['n_targets']:<3d} {st['n_frames']:>8d} "
+              f"{fmt(st['median_mm']):>7s} {fmt(st['p90_mm']):>7s} "
+              f"{fmt(st['median_deg']):>7s} {fmt(st['p90_deg']):>7s}"
+              + ("  (in_sample)" if st.get("in_sample") else ""))
+    print(f"relatorio em {d}/report.json")
+
+
+def run_screen_calibration(canvas, gaze_dir, origin_xy, w, obs, key):
+    """
+    One frame of the screen calibration state machine, drawn on the canvas.
+
+    P: per target, CAL_SETTLE frames to land the eye, then CAL_COLLECT frames
+    collecting gaze features. After the calib block, fit the affine map by
     least squares and save it.
+    G (session is not None): scale step, the same calib block plus an arrow
+    phase (answer with F = left, J = right), then 3 blocks of random targets,
+    each one behind an instruction screen. Every frame with face and matrix
+    (`obs`) is recorded. `key` is the key pressed after the previous frame.
     """
     sc = SCREEN_CAL
-    tx_norm, ty_norm = CAL_POINTS[sc["idx"]]
-    target_px = (int(tx_norm * w), int(ty_norm * h))
+    s = sc["session"]
+    ch, cw = canvas.shape[:2]
+    font = cv.FONT_HERSHEY_SIMPLEX
+    if s is not None:
+        s["canvas"] = (cw, ch)
 
-    # Draw the target: pulsing ring + center dot
-    cv.circle(frame, target_px, 18, (0, 200, 255), 2, cv.LINE_AA)
-    cv.circle(frame, target_px, 4, (0, 200, 255), -1, cv.LINE_AA)
-    cv.putText(frame, f"olhe para o alvo  ({sc['idx'] + 1}/9)", (20, h - 24),
-               cv.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 255), 2, cv.LINE_AA)
+    if sc["wait"] is not None:                    # instruction screen, G only
+        cv.putText(canvas, sc["wait"], (20, ch // 2), font, 0.8, (255, 255, 255), 2, cv.LINE_AA)
+        cv.putText(canvas, "ESPACO para continuar", (20, ch // 2 + 40), font, 0.7,
+                   (0, 200, 255), 2, cv.LINE_AA)
+        if key == 32:
+            sc["wait"] = None
+            if s["iris_ref"] is None:             # the first screen precedes the scale step
+                sc["scale"] = []
+        return
 
+    if sc["scale"] is not None:                   # scale step: iris size at SCALE_DIST_MM
+        cv.putText(canvas, f"medindo a iris  ({len(sc['scale'])}/30)", (20, ch // 2), font,
+                   0.8, (0, 200, 255), 2, cv.LINE_AA)
+        if obs is not None:
+            sc["scale"].append(obs["lm"])
+        if len(sc["scale"]) >= 30:
+            diam = iris_diameters(np.array(sc["scale"]), s["capture_w"], s["capture_h"])
+            s["iris_ref"] = np.median(diam, axis=0)
+            sc["scale"] = None
+        return
+
+    x, y, block = sc["points"][sc["idx"]]
+    tx, ty = int(x * cw), int(y * ch)
+
+    # Arrow answer: only a key pressed while the arrow was on screen; the first decides.
+    answer = None
+    if s is not None and sc["frames"] > CAL_SETTLE + CAL_COLLECT and key in (ord("f"), ord("j")):
+        answer = "L" if key == ord("f") else "R"
     sc["frames"] += 1
-    if sc["frames"] > CAL_SETTLE and gaze_dir is not None:
-        feat = gaze_features(origin_xy, gaze_dir, w)
-        if feat is not None:
-            sc["samples"].append(feat)
+    f = sc["frames"]
+    phase = ("settle" if f <= CAL_SETTLE
+             else "collect" if f <= CAL_SETTLE + CAL_COLLECT else "arrow")
 
-    if sc["frames"] >= CAL_SETTLE + CAL_COLLECT:
-        if sc["samples"]:
+    cv.circle(canvas, (tx, ty), 18, (0, 200, 255), 2, cv.LINE_AA)
+    if phase == "arrow":
+        side = -1 if s["arrows"][sc["idx"]] == "L" else 1
+        # white arrow in place of the center dot, ~20 px tall head
+        cv.arrowedLine(canvas, (tx - 20 * side, ty), (tx + 20 * side, ty), (255, 255, 255),
+                       thickness=3, line_type=cv.LINE_AA, tipLength=0.35)
+    else:
+        cv.circle(canvas, (tx, ty), 4, (0, 200, 255), -1, cv.LINE_AA)
+    in_block = [i for i, p in enumerate(sc["points"]) if p[2] == block]
+    label = "olhe para o alvo" if s is None else block
+    cv.putText(canvas, f"{label}  ({sc['idx'] - in_block[0] + 1}/{len(in_block)})",
+               (20, ch - 24), font, 0.7, (0, 200, 255), 2, cv.LINE_AA)
+
+    feat = gaze_features(origin_xy, gaze_dir, w) if gaze_dir is not None else None
+    if phase == "collect" and feat is not None:
+        sc["samples"].append(feat)
+
+    if s is not None:
+        if obs is None:
+            s["no_face"] += 1
+        else:
+            # face crop from the clean mirrored frame: landmark box + 20% per side
+            H, W = obs["clean"].shape[:2]
+            px = obs["lm"][:, :2] * (W, H)
+            lo, hi = px.min(axis=0), px.max(axis=0)
+            pad = 0.2 * (hi - lo)
+            x0, y0 = np.maximum(lo - pad, 0).astype(int)
+            x1, y1 = np.minimum(hi + pad, (W, H)).astype(int)
+            fid = len(s["rows"])
+            cv.imwrite(f"{s['dir']}/faces/{fid:06d}.jpg", obs["clean"][y0:y1, x0:x1],
+                       [cv.IMWRITE_JPEG_QUALITY, 95])
+            s["rows"].append((fid, int((obs["t"] - s["t0"]) * 1000), sc["idx"], phase,
+                              x0, y0, x1 - x0, y1 - y0,
+                              "" if feat is None else feat[0], "" if feat is None else feat[1]))
+            s["lms"].append(obs["lm"])
+            s["mats"].append(obs["matrix"])
+
+    if answer or f >= CAL_SETTLE + CAL_COLLECT + (ARROW_FRAMES if s is not None else 0):
+        if block == "calib" and sc["samples"]:
             mean_tan = np.median(np.array(sc["samples"]), axis=0)  # robust to blinks
-            sc["data"].append(((tx_norm, ty_norm), mean_tan))
+            sc["data"].append(((x, y), mean_tan))
+        if s is not None:
+            arrow = s["arrows"][sc["idx"]]
+            s["targets"].append((sc["idx"], block, x, y, arrow, answer or "", int(answer == arrow)))
         sc["idx"] += 1
         sc["frames"] = 0
         sc["samples"] = []
+        nxt = sc["points"][sc["idx"]][2] if sc["idx"] < len(sc["points"]) else None
+        ended = nxt != block
 
-        if sc["idx"] >= len(CAL_POINTS):
-            sc["active"] = False
-            sc["idx"] = 0
+        # The map is fitted at the end of the calib block, not at the end of the list.
+        if ended and block == "calib":
             if len(sc["data"]) >= 6:   # need enough points for a stable fit
                 X = np.array([[t[0], t[1], 1.0] for _, t in sc["data"]])
                 Y = np.array([p for p, _ in sc["data"]])
                 sc["map"], *_ = np.linalg.lstsq(X, Y, rcond=None)
                 save_calibration()
                 print("mapa de tela ajustado e salvo")
+                if s is not None:
+                    s["cal"] = {"tune": dict(TUNE), "offsets": CAL["offsets"],
+                                "screen_map": sc["map"].tolist()}
             else:
-                print("\namostras insuficientes — repita a calibracao (P)")
-            sc["data"] = []
+                print("\namostras insuficientes — repita a calibracao (P/G)")
+                nxt = None             # ends the session
+
+        if nxt is None:
+            if s is not None:
+                write_session(sc["idx"] >= len(sc["points"]))
+            sc.update(active=False, idx=0, data=[], session=None)
+        elif ended:
+            sc["wait"] = G_TEXT[nxt]
 
 
 def draw_status(frame, text):
@@ -461,19 +664,35 @@ def main():
     load_calibration()
     detector = setup_detector()
     cap = cv.VideoCapture(0)
+    cap.set(cv.CAP_PROP_FOURCC, cv.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv.CAP_PROP_FRAME_WIDTH, CAPTURE_SIZE[0])
+    cap.set(cv.CAP_PROP_FRAME_HEIGHT, CAPTURE_SIZE[1])
+    # the webcam may refuse the request: keep the real size
+    cap_w = int(cap.get(cv.CAP_PROP_FRAME_WIDTH))
+    cap_h = int(cap.get(cv.CAP_PROP_FRAME_HEIGHT))
+    print(f"captura: {cap_w}x{cap_h}")
     ts = 0
+    fps, t_prev, key = 0.0, time.monotonic(), 255
 
-    cv.namedWindow("gaze", cv.WND_PROP_FULLSCREEN)
+    # FREERATIO: the image fills the window, no bars. GUI_NORMAL: no Qt toolbar.
+    cv.namedWindow("gaze", cv.WINDOW_NORMAL | cv.WINDOW_FREERATIO | cv.WINDOW_GUI_NORMAL)
     cv.setWindowProperty("gaze", cv.WND_PROP_FULLSCREEN, cv.WINDOW_FULLSCREEN)
 
-    print("Running — Q sai | C neutro | V vertical | P calibra tela")
+    print("Running — Q sai | C neutro | V vertical | P calibra tela | G coleta")
 
     while True:
         ret, bgr = cap.read()
         if not ret:
             break
 
+        now = time.monotonic()
+        fps_now = 1.0 / max(now - t_prev, 1e-6)
+        fps = fps_now if fps == 0 else 0.95 * fps + 0.05 * fps_now
+        t_prev = now
+
         bgr = cv.flip(bgr, 1)
+        in_g = SCREEN_CAL["session"] is not None
+        clean = bgr.copy() if in_g else None   # the drawing below paints over bgr
         rgb = cv.cvtColor(bgr, cv.COLOR_BGR2RGB)
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         result = detector.detect_for_video(mp_img, ts)
@@ -481,8 +700,9 @@ def main():
 
         frame = bgr  # draw directly over the camera view
         h, w = frame.shape[:2]
+        info = f"  {cap_w}x{cap_h}  {fps:.0f} fps"
 
-        raw_offsets = None
+        raw_offsets = avg_gaze = avg_origin = obs = None
         if result.face_landmarks:
             lm = result.face_landmarks[0]
             draw_construction_lines(frame, lm, w, h)
@@ -490,11 +710,11 @@ def main():
                 matrix = result.facial_transformation_matrixes[0]
                 axes = head_axes(matrix)
                 raw_offsets, residual_y, avg_gaze, avg_origin = draw_eyeballs(frame, lm, axes, w, h)
-                if SCREEN_CAL["active"]:
-                    run_screen_calibration(frame, avg_gaze, avg_origin, w, h)
-                else:
-                    draw_gaze_point(frame, avg_gaze, avg_origin, w, h)
                 draw_yaw_debug(frame, axes[2])
+                if in_g:
+                    obs = {"clean": clean, "t": now,
+                           "lm": np.array([[p.x, p.y, p.z] for p in lm], np.float32),
+                           "matrix": np.asarray(matrix, np.float32)}
 
                 # V auto-calibration: collect (sin_pitch, residual) pairs
                 if REC["active"]:
@@ -515,14 +735,39 @@ def main():
                             print(f"slope={b:+.3f} → depth_v ajustado para {TUNE['depth_v']:.2f}")
             status = "face detected"
             status += "  [calibrado]" if CAL["offsets"] else "  [C = calibrar olhando p/ camera]"
-            draw_status(frame, status)
+            draw_status(frame, status + info)
         else:
-            draw_status(frame, "no face")
+            draw_status(frame, "no face" + info)
 
-        cv.imshow("gaze", frame)
+        # Canvas: black background the size of the window area. The window area
+        # may only reach full screen a few frames after the start, so read it
+        # every frame.
+        _, _, rw, rh = cv.getWindowImageRect("gaze")
+        cw, ch = (rw, rh) if rw > 0 and rh > 0 else (w, h)
+        canvas = np.zeros((ch, cw, 3), np.uint8)
+        if not in_g:                           # G shows no camera image
+            scale = min(cw / w, ch / h)
+            nw, nh = int(w * scale), int(h * scale)
+            x0, y0 = (cw - nw) // 2, (ch - nh) // 2
+            canvas[y0:y0 + nh, x0:x0 + nw] = cv.resize(frame, (nw, nh))
+        cv.rectangle(canvas, (0, 0), (cw - 1, ch - 1), (128, 128, 128), 1)
+
+        if in_g:
+            SCREEN_CAL["session"]["fps"].append(fps)
+        # G runs on every frame (face or not); P only advances with a face.
+        if SCREEN_CAL["active"] and (in_g or avg_gaze is not None):
+            run_screen_calibration(canvas, avg_gaze, avg_origin, w, obs, key)
+        elif avg_gaze is not None:
+            draw_gaze_point(canvas, avg_gaze, avg_origin, w)
+
+        cv.imshow("gaze", canvas)
         key = cv.waitKey(1) & 0xFF
         if key == ord("q"):
+            if SCREEN_CAL["session"] is not None:
+                write_session(False)
             break
+        if SCREEN_CAL["session"] is not None:
+            continue                           # c, v, p and g do nothing during G
         if key == ord("c") and raw_offsets is not None:
             CAL["offsets"] = raw_offsets
             save_calibration()
@@ -532,8 +777,30 @@ def main():
             REC["data"] = []
             print("\ngravando — acene a cabeca (sim-sim) olhando para a LENTE...")
         if key == ord("p"):
-            SCREEN_CAL.update(active=True, idx=0, frames=0, samples=[], data=[])
+            SCREEN_CAL.update(active=True, idx=0, frames=0, samples=[], data=[],
+                              points=[(x, y, "calib") for x, y in CAL_POINTS],
+                              session=None, wait=None, scale=None)
             print("\ncalibracao de tela: olhe para cada alvo ate ele avancar")
+        if key == ord("g"):
+            t = time.time()
+            seed = int(t)                      # session start, in seconds
+            rng = np.random.default_rng(seed)
+            points = [(x, y, "calib") for x, y in CAL_POINTS]
+            for block in ("parada", "movimento", "distancia"):
+                points += [(float(x), float(y), block)
+                           for x, y in rng.uniform(0.05, 0.95, (N_PER_BLOCK, 2))]
+            d = f"{SESSIONS_DIR}/{time.strftime('%Y%m%d-%H%M%S', time.localtime(t))}"
+            os.makedirs(f"{d}/faces", exist_ok=True)
+            SCREEN_CAL.update(
+                active=True, idx=0, frames=0, samples=[], data=[], points=points,
+                wait=G_TEXT["escala"], scale=None,
+                session={"dir": d, "seed": seed, "t0": time.monotonic(),
+                         "arrows": [("L", "R")[a] for a in rng.integers(0, 2, len(points))],
+                         "capture_w": cap_w, "capture_h": cap_h, "canvas": (cw, ch),
+                         "rows": [], "lms": [], "mats": [], "targets": [], "no_face": 0,
+                         "iris_ref": None, "fps": [],
+                         "cal": {"tune": None, "offsets": None, "screen_map": None}})
+            print(f"\nsessao G em {d}")
 
     cap.release()
     detector.close()

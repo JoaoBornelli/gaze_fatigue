@@ -20,10 +20,15 @@ O modelo `face_landmarker.task` está no repo (copiado do projeto rPPG_Estudo).
 | `C` | Calibra o **neutro por olho** (angle kappa): de frente, olhando pra lente da câmera |
 | `V` | Auto-calibra a **paralaxe vertical**: acene "sim-sim" por ~5s olhando pra lente |
 | `P` | **Calibração de tela** 9 pontos: olhe para cada alvo até avançar |
+| `G` | **Coleta com alvo em mm**: escala da íris, os 9 pontos do `P` e 3 blocos de 30 alvos sorteados (cabeça parada, em movimento, distância variável). Responda a seta com `F` (esquerda) ou `J` (direita). Grava a sessão e mostra o erro do modelo atual |
 | `Q` | Sai |
 
 A calibração persiste em `calibration.json` (gitignored — é estado pessoal,
 por usuário/câmera).
+
+As sessões do `G` ficam em `sessions/<AAAAMMDD-HHMMSS>/` (gitignored — os recortes
+do rosto são dado pessoal): `meta.json`, `targets.csv`, `frames.csv`, `faces/`,
+`landmarks.npy`, `head_matrix.npy` e `report.json`.
 
 ## O modelo
 
